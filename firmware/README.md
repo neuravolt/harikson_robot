@@ -73,7 +73,9 @@ instead.
 With no Wi-Fi saved (new robot, or after factory reset) the robot opens an open Wi-Fi
 network `Harikson-XXXX` (last 4 of its ID) and beeps. Join it from a phone: the setup page
 opens by itself (or go to 192.168.4.1). Pick the network, type the password, Save: the robot
-stores it in NVS and restarts. To change Wi-Fi later, hold BOOT 3 s and release (before 8 s):
+stores it in NVS and restarts. If the saved Wi-Fi fails at power-on (wrong password, new router), the setup network opens
+for 10 minutes, then the robot restarts and tries again. To change Wi-Fi any time, hold BOOT 3 s
+and release (before 8 s):
 the setup network opens for 10 minutes, then the robot restarts on the old Wi-Fi.
 `secrets.h` is optional; if present its Wi-Fi is used only when nothing is saved (dev robot).
 
@@ -86,4 +88,4 @@ the robot speaks. The sticker holds no secret.
 - Compile with `USE_TLS 1` and check "Sketch uses …" is under 85% of 6 MB (5.35 MB)
 - Test OTA + rollback on the real robot (release a build that cannot log in; it must roll back)
 - Opus audio, wake-word accuracy test, echo test
-- Test the Wi-Fi setup page on the robot (Android and iPhone)
+- Test the Wi-Fi setup page on the robot (Android and iPhone; robot needs 2.4 GHz Wi-Fi)

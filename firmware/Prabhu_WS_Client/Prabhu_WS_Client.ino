@@ -1870,7 +1870,11 @@ void connectWiFi() {
     Serial.printf("[WIFI] OK, IP=%s RSSI=%d\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
-    Serial.println("[WIFI] Fail - router band? BOOT 3 s = Wi-Fi badlo");
+    // Galat password ya router badla: setup page 10 min, phir restart + retry
+    // (router sirf band tha to agli baar khud jud jaayega)
+    Serial.println("[WIFI] Fail - setup page khol rahe hain");
+    portalStart(10UL * 60 * 1000);
+    return;
   }
   WiFi.setAutoReconnect(true);
 }
