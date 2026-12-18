@@ -34,7 +34,14 @@ export default function App() {
   const [memories, setMemories] = useState([])
   const [newMemory, setNewMemory] = useState('')
   const loadMemories = () => req('/api/memories').then(r => setMemories(r.memories)).catch(e => notify(e.message))
-  useEffect(() => { if (tab === 'settings' && token) loadMemories() }, [tab, token])
+  const [circle, setCircle] = useState({ members: [], incoming: [], outgoing: [] })
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [msg, setMsg] = useState({ to: '', text: '' })
+  const loadCircle = () => req('/api/circle').then(setCircle).catch(e => notify(e.message))
+  useEffect(() => { if (tab === 'settings' && token) { loadMemories(); loadCircle() } }, [tab, token])
+  async function circleAction(path, method) {
+    try { setCircle(await req(path, { method })) } catch (e) { notify(e.message) }
+  }
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ email: '', password: '', owner_name: 'Ajay', home_city: 'Delhi' })
   const [err, setErr] = useState('')
@@ -534,6 +541,53 @@ export default function App() {
                 try { await req('/api/memories', { method: 'POST', body: JSON.stringify({ text: newMemory }) }); setNewMemory(''); loadMemories() }
                 catch (e) { notify(e.message) }
               }}>Add</button>
+            </div>
+          </div>
+        )}
+        {tab === 'settings' && (
+          <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
+            <div className="card-title"><h3>Family Circle &amp; Messages</h3><span className="badge accent">{circle.members.length} family</span></div>
+            <p className="muted">Family in your circle can send spoken messages to your robots, and you to theirs: "Harikson, send a message to Sunita: dinner at 8." Your own robots can message each other by name. A robot that is offline hears it when it is back.</p>
+            {circle.incoming.map(m => (
+              <div className="list-row between" key={m.tenant_id}>
+                <span><b>{m.name}</b> ({m.email}) wants to join your circle</span>
+                <div className="row">
+                  <button className="btn" onClick={() => circleAction(`/api/circle/${m.tenant_id}/accept`, 'POST')}>Accept</button>
+                  <button className="btn ghost" onClick={() => circleAction(`/api/circle/${m.tenant_id}`, 'DELETE')}>Decline</button>
+                </div>
+              </div>
+            ))}
+            {circle.members.map(m => (
+              <div className="list-row between" key={m.tenant_id}>
+                <span><b>{m.name}</b> <span className="muted">{m.email}</span></span>
+                <button className="btn ghost" onClick={() => { if (confirm(`Remove ${m.name} from your circle?`)) circleAction(`/api/circle/${m.tenant_id}`, 'DELETE') }}>Remove</button>
+              </div>
+            ))}
+            {circle.outgoing.map(m => (
+              <div className="list-row between" key={m.tenant_id}>
+                <span className="muted">Invited {m.email}, waiting</span>
+                <button className="btn ghost" onClick={() => circleAction(`/api/circle/${m.tenant_id}`, 'DELETE')}>Cancel</button>
+              </div>
+            ))}
+            <div className="row" style={{ marginTop: 10 }}>
+              <input style={{ flex: 1 }} type="email" value={inviteEmail} placeholder="Their Harikson account email" onChange={e => setInviteEmail(e.target.value)} />
+              <button className="btn" disabled={!inviteEmail.includes('@')} onClick={async () => {
+                try { const r = await req('/api/circle', { method: 'POST', body: JSON.stringify({ email: inviteEmail }) }); notify(r.note); setInviteEmail(''); loadCircle() }
+                catch (e) { notify(e.message) }
+              }}>Invite</button>
+            </div>
+            <label style={{ marginTop: 16 }}>Send a message</label>
+            <div className="row">
+              <select value={msg.to} onChange={e => setMsg({ ...msg, to: e.target.value })}>
+                <option value="">To…</option>
+                {devices.map(d => <option key={d.device_id} value={d.name}>{d.name}</option>)}
+                {circle.members.map(m => <option key={m.tenant_id} value={m.email}>{m.name}</option>)}
+              </select>
+              <input style={{ flex: 1 }} maxLength={300} value={msg.text} placeholder="Dinner is ready" onChange={e => setMsg({ ...msg, text: e.target.value })} />
+              <button className="btn" disabled={!msg.to || !msg.text.trim()} onClick={async () => {
+                try { const r = await req('/api/messages', { method: 'POST', body: JSON.stringify(msg) }); notify(r.detail); setMsg({ ...msg, text: '' }) }
+                catch (e) { notify(e.message) }
+              }}>Send</button>
             </div>
           </div>
         )}

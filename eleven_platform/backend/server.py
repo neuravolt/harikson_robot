@@ -303,7 +303,7 @@ def _system_prompt(tenant: dict, volume: int | None = None) -> str:
         + "in 1 to 2 short spoken sentences with no markdown or symbols. "
         "Use conversation history to understand follow-up questions and pronouns. "
         "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures, live weather "
-        "and memory. Save a memory only when the owner asks you to remember something. "
+        "memory and messages to family. Save a memory only when the owner asks you to remember something. "
         "Never say you did one of these without calling its tool. When you call a tool, do not describe the action "
         "yourself: the robot speaks the confirmation. Numbers inside a question (like 50 percent of 200) are not volume commands."
     )
@@ -344,6 +344,10 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"fact": {"type": "string", "description": "e.g. Mother's birthday is 5 March"}}, "required": ["fact"]}},
     {"name": "forget", "description": "Delete a remembered fact the owner asked you to forget.",
      "parameters": {"type": "object", "properties": {"id": {"type": "integer", "description": "the fact's id from the list you were given"}}, "required": ["id"]}},
+    {"name": "send_message", "description": "Send a spoken message to one of the owner's other robots, or to a family member in their circle.",
+     "parameters": {"type": "object", "properties": {
+         "to": {"type": "string", "description": "robot name or person's name"},
+         "message": {"type": "string", "description": "the message, in the owner's words"}}, "required": ["to", "message"]}},
     {"name": "get_weather", "description": "Live weather for a city (the home city if none is said).",
      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
 ]
@@ -471,6 +475,9 @@ async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict)
         except (TypeError, ValueError):
             ok = False
         return "Okay, I forgot it." if ok else "I could not find that in my memory."
+    if name == "send_message":
+        r = await send_robot_message(ten, str(args.get("to") or ""), str(args.get("message") or ""), from_device=did)
+        return r["say"]
     if name == "get_weather":
         city = re.sub(r"[^A-Za-z .-]", "", str(args.get("city") or ""))[:40].strip()
         return await asyncio.to_thread(fetch_weather_sync, f"weather in {city}" if city else "weather", ten["home_city"]) or ""
@@ -624,6 +631,49 @@ async def push_tts_to_device(device_id: str, text: str, gesture: str | None = No
     pcm = await tts_pcm_async(text, ten["tts_voice"])
     await send_pcm_turn(ws, turn, pcm, state, follow_up=follow_up)
     return True
+
+
+async def deliver_messages(device_id: str) -> None:
+    """Speak queued messages on the robot, oldest first; each is removed once spoken."""
+    for msg in db.pending_messages(device_id):
+        if not await push_tts_to_device(device_id, f"Message from {msg['from_name']}: {msg['text']}"):
+            return  # offline again: the rest wait
+        db.delete_message(msg["id"])
+
+
+def message_targets(ten: dict, to: str, from_device: str = "") -> tuple[str, list[str]]:
+    """(name to say, robot IDs) for a robot of this account or a circle member; ("", []) if none."""
+    want = re.sub(r"\s+", " ", to).strip().lower()
+    if not want:
+        return "", []
+    for d in db.list_devices(ten["tenant_id"]):
+        if d["device_id"] != from_device and (want in d["name"].lower() or d["name"].lower() in want):
+            return d["name"], [d["device_id"]]
+    for m in db.circle_view(ten["tenant_id"])["members"]:
+        name = m["name"].lower()
+        if want in name or name in want or want == m["email"]:
+            return m["name"], [d["device_id"] for d in db.list_devices(m["tenant_id"])]
+    return "", []
+
+
+async def send_robot_message(ten: dict, to: str, text: str, from_device: str = "") -> dict:
+    text = re.sub(r"\s+", " ", text).strip()[:300]
+    name, devices = message_targets(ten, to, from_device)
+    if not text:
+        return {"ok": False, "say": "What should the message say?"}
+    if not name:
+        return {"ok": False, "say": "I could not find that robot or family member. Add family in the app under Family Circle."}
+    if not devices:
+        return {"ok": False, "say": f"{name} has no robot yet."}
+    live = 0
+    for d in devices:
+        db.queue_message(d, ten["owner_name"], text)
+        if d in ACTIVE_DEVICES:
+            live += 1
+            asyncio.create_task(deliver_messages(d))
+    log.info("message from account %s to %d robots (%d online)", ten["tenant_id"], len(devices), live)
+    return {"ok": True, "say": f"Message sent to {name}." if live else
+            f"Message saved. {name} will hear it when their robot is back online."}
 
 
 # ===================== Automation / Scheduler Loop =====================
@@ -1010,6 +1060,48 @@ def api_memory_delete(memory_id: int, ten: dict = Depends(get_current_tenant)):
     if not db.delete_memory(ten["tenant_id"], memory_id):
         raise HTTPException(status_code=404, detail="Not found")
     return {"ok": True}
+
+
+class CircleInviteBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class MessageBody(BaseModel):
+    to: str = Field(min_length=1, max_length=80)
+    text: str = Field(min_length=1, max_length=300)
+
+
+@app.get("/api/circle")
+def api_circle(ten: dict = Depends(get_current_tenant)):
+    return db.circle_view(ten["tenant_id"])
+
+
+@app.post("/api/circle")
+def api_circle_invite(body: CircleInviteBody, ten: dict = Depends(get_current_tenant)):
+    db.circle_invite(ten["tenant_id"], body.email)
+    return {"ok": True, "note": "If that email has a Harikson account, they will see your invite in their app."}
+
+
+@app.post("/api/circle/{other}/accept")
+def api_circle_accept(other: str, ten: dict = Depends(get_current_tenant)):
+    if not db.circle_accept(ten["tenant_id"], other):
+        raise HTTPException(status_code=404, detail="No such invite")
+    return db.circle_view(ten["tenant_id"])
+
+
+@app.delete("/api/circle/{other}")
+def api_circle_remove(other: str, ten: dict = Depends(get_current_tenant)):
+    if not db.circle_remove(ten["tenant_id"], other):
+        raise HTTPException(status_code=404, detail="Not in your circle")
+    return db.circle_view(ten["tenant_id"])
+
+
+@app.post("/api/messages")
+async def api_send_message(body: MessageBody, ten: dict = Depends(get_current_tenant)):
+    r = await send_robot_message(ten, body.to, body.text)
+    if not r["ok"]:
+        raise HTTPException(status_code=400, detail=r["say"])
+    return {"ok": True, "detail": r["say"]}
 
 
 @app.put("/api/tenant/settings")
@@ -1415,6 +1507,8 @@ async def device_ws(ws: WebSocket):
                 ten = db.get_tenant_by_id(dev["tenant_id"]) or {"owner_name": "Prabhu"}
                 await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"]}))
                 await push_alarms(did)
+                if db.pending_messages(did):
+                    asyncio.get_running_loop().call_later(3, lambda d=did: asyncio.create_task(deliver_messages(d)))
                 offer = ota_offer(str(m.get("fw") or "0.1.0"))
                 if offer:
                     log.info("offering OTA %s to %s (has %s)", offer["version"], did, m.get("fw"))

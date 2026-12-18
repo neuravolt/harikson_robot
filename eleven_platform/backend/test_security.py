@@ -186,7 +186,7 @@ assert all(i["label"] != "old" for i in db.robot_alarms("PR-2"))  # fired alarms
 
 # Indexes exist
 with db.get_conn() as conn:
-    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 9
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 10
 
 with db.get_conn() as conn:
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -359,5 +359,40 @@ assert r.status_code == 200 and len(c.get("/api/memories", headers=BOSS).json()[
 assert c.post("/api/memories", json={"text": ""}, headers=BOSS).status_code == 422
 assert tool("forget", {"id": mid}) == "Okay, I forgot it." and "could not find" in tool("forget", {"id": mid})
 assert c.delete(f"/api/memories/{r.json()['id']}", headers=BOSS).status_code == 200
+
+# Family circle and robot messages: both sides must agree; offline robots get them later
+tid_of = lambda h: server.jwt.decode(h["Authorization"][7:], server.JWT_SECRET, algorithms=["HS256"])["sub"]  # noqa: E731
+tA, tB = tid_of(A), tid_of(B)
+with db.get_conn() as conn:
+    conn.execute("UPDATE tenants SET owner_name = 'Sunita' WHERE tenant_id = ?", (tB,))
+    for did, t, n in (("PR-MSG-A", tA, "Kitchen Robot"), ("PR-MSG-A2", tA, "Bedroom Robot"), ("PR-MSG-B", tB, "Mummy Robot")):
+        conn.execute("INSERT INTO devices (device_id, tenant_id, name, device_token) VALUES (?, ?, ?, ?)", (did, t, n, "x" * 40))
+tenA = db.get_tenant_by_id(tA)
+send = lambda to, text, h=A: c.post("/api/messages", json={"to": to, "text": text}, headers=h)  # noqa: E731
+assert send("Sunita", "hello").status_code == 400                     # not in circle yet
+assert c.post("/api/circle", json={"email": "nobody@x.in"}, headers=A).json()["ok"]  # no account leak
+assert c.post("/api/circle", json={"email": "b@x.in"}, headers=A).status_code == 200
+assert send("Sunita", "hello").status_code == 400                     # invited, not accepted
+assert c.get("/api/circle", headers=B).json()["incoming"][0]["tenant_id"] == tA
+assert c.post(f"/api/circle/{tA}/accept", headers=A).status_code == 404  # only the invited side accepts
+assert c.post(f"/api/circle/{tA}/accept", headers=B).status_code == 200
+r = send("sunita", "Dinner at 8")
+assert r.status_code == 200 and "back online" in r.json()["detail"], r.text
+assert [m["text"] for m in db.pending_messages("PR-MSG-B")] == ["Dinner at 8"]
+assert db.pending_messages("PR-MSG-B")[0]["from_name"] == tenA["owner_name"]
+assert send("kitchen", "Come down", h=A).status_code == 200 and db.pending_messages("PR-MSG-A")
+assert server.message_targets(tenA, "kitchen robot", from_device="PR-MSG-A")[1] == []  # not to itself
+spoken = []
+async def fake_push(did, text, **k):
+    spoken.append((did, text)); return True
+real_push, server.push_tts_to_device = server.push_tts_to_device, fake_push
+asyncio.run(server.deliver_messages("PR-MSG-B"))
+server.push_tts_to_device = real_push
+assert spoken == [("PR-MSG-B", f"Message from {tenA['owner_name']}: Dinner at 8")] and not db.pending_messages("PR-MSG-B")
+for i in range(db.MESSAGE_QUEUE_MAX + 5):
+    db.queue_message("PR-MSG-B", "x", str(i))
+assert len(db.pending_messages("PR-MSG-B")) == db.MESSAGE_QUEUE_MAX
+assert c.delete(f"/api/circle/{tA}", headers=B).status_code == 200
+assert send("Sunita", "still there?").status_code == 400              # left the circle
 
 print("all security checks passed")
