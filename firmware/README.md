@@ -89,3 +89,13 @@ the robot speaks. The sticker holds no secret.
 - Test OTA + rollback on the real robot (release a build that cannot log in; it must roll back)
 - Opus audio, wake-word accuracy test, echo test
 - Test the Wi-Fi setup page on the robot (Android and iPhone; robot needs 2.4 GHz Wi-Fi)
+
+## Mic mute and offline reply
+
+- Short BOOT press (under 3 s): microphone off/on. Falling tone = off, rising tone = on.
+  Also from the app (Devices → Mute Mic) or by voice ("turn off your microphone"); only the
+  button or the app turns it back on. Saved across power cuts. While muted the robot ignores
+  the wake word and gives one low beep. If an alarm is ringing, a short press stops the alarm instead.
+- No internet: after the wake word the robot says "Sorry, I am offline right now. Please check
+  the Wi-Fi." from a clip stored in flash (`offline_clip.h`, about 140 KB).
+

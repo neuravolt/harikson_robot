@@ -350,6 +350,8 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {
          "to": {"type": "string", "description": "robot name or person's name"},
          "message": {"type": "string", "description": "the message, in the owner's words"}}, "required": ["to", "message"]}},
+    {"name": "mute_mic", "description": "Turn the robot's microphone off for privacy. Only the button on the robot or the app turns it back on.",
+     "parameters": {"type": "object", "properties": {}}},
     {"name": "get_weather", "description": "Live weather for a city (the home city if none is said).",
      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
 ]
@@ -480,6 +482,10 @@ async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict)
     if name == "send_message":
         r = await send_robot_message(ten, str(args.get("to") or ""), str(args.get("message") or ""), from_device=did)
         return r["say"]
+    if name == "mute_mic":
+        db.set_device_audio_state(tid, did, muted=True)
+        await ws.send_text(json.dumps({"type": "config", "muted": True}))
+        return "Microphone off. Press my button or use the app to turn it back on."
     if name == "get_weather":
         city = re.sub(r"[^A-Za-z .-]", "", str(args.get("city") or ""))[:40].strip()
         return await asyncio.to_thread(fetch_weather_sync, f"weather in {city}" if city else "weather", ten["home_city"]) or ""
@@ -1305,6 +1311,8 @@ async def api_control_device(device_id: str, body: ControlBody, ten: dict = Depe
         if body.volume is not None:
             entry["state"]["volume"] = dev["volume"]
             await ws.send_text(json.dumps({"type": "config", "volume": dev["volume"]}))
+        if body.muted is not None:
+            await ws.send_text(json.dumps({"type": "config", "muted": body.muted}))
         if body.gesture:
             await ws.send_text(json.dumps({"type": "gesture", "name": body.gesture, "arm": "right"}))
         if body.speak:
@@ -1598,7 +1606,8 @@ async def device_ws(ws: WebSocket):
                 log.info("robot online: %s (account %s)", did, dev["tenant_id"])
                 db.update_device_telemetry(did, online=True, fw=str(m.get("fw") or "0.1.0"))
                 ten = db.get_tenant_by_id(dev["tenant_id"]) or {"owner_name": "Prabhu"}
-                await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"]}))
+                await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"],
+                                               "muted": bool(dev.get("muted"))}))
                 await push_alarms(did)
                 if db.pending_messages(did):
                     asyncio.get_running_loop().call_later(3, lambda d=did: asyncio.create_task(deliver_messages(d)))
@@ -1606,6 +1615,9 @@ async def device_ws(ws: WebSocket):
                 if offer:
                     log.info("offering OTA %s to %s (has %s)", offer["version"], did, m.get("fw"))
                     await ws.send_text(json.dumps(offer))
+
+            elif t == "mute" and state["tenant_id"]:  # BOOT button on the robot: keep the app in step
+                db.set_device_audio_state(state["tenant_id"], state["device_id"], muted=bool(m.get("muted")))
 
             elif t == "status" and state["device_id"]:
                 db.update_device_telemetry(state["device_id"], True, rssi=int(m.get("rssi", 0)), heap=int(m.get("heap", 0)), uptime=int(m.get("uptime", 0)))

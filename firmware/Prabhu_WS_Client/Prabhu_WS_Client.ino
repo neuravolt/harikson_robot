@@ -28,6 +28,7 @@
   (OTA: server "ota" -> download, SHA-256 check, 5 min mein confirm warna rollback)
   (/v1/register + NVS token ab hai: Serial "F<factory secret>")
   (Wi-Fi: NVS, setup page "Harikson-XXXX"; BOOT 3 s = Wi-Fi badlo)
+  (Mic mute: BOOT chhota press / app / "mic band karo"; offline = flash clip bolta hai)
 
   Libraries (Arduino Library Manager se install karo):
     - "ArduinoJson" by Benoit Blanchon (v7)
@@ -91,6 +92,7 @@
 #endif
 #include <DNSServer.h>
 #include <WebServer.h>
+#include "offline_clip.h"
 
 // ===================== Server =====================
 // USE_TLS 0 = local test (laptop pe test_server.py / uvicorn, Mac ka IP)
@@ -536,6 +538,7 @@ char deviceId[16];
 int g_turn = 0;
 int g_playTurn = -1;
 int g_volume = 70; // 0..100%, server "welcome"/"config" se aata hai
+bool g_micMuted = false; // privacy: wake word ignore (BOOT chhota press / app / voice), NVS "micmute"
 String g_owner = "";
 
 // Login credentials (NVS namespace "harikson")
@@ -746,6 +749,40 @@ void playWakeChime() {
   playTone(880.0f, 110, 10500.0f * scale); // A5
 }
 
+// Flash se recorded clip bajao (internet ke bina bhi)
+void playClip(const int16_t *pcm, size_t n) {
+  static int16_t buf[256 * 2];
+  float gain = max(g_volume, 30) / 100.0f;
+  for (size_t done = 0; done < n;) {
+    size_t chunk = min((size_t)256, n - done);
+    for (size_t i = 0; i < chunk; i++)
+      buf[2 * i] = buf[2 * i + 1] = (int16_t)(pcm[done + i] * gain);
+    size_t wr = 0;
+    i2s_channel_write(txCh, buf, chunk * 4, &wr, pdMS_TO_TICKS(200));
+    done += chunk;
+  }
+}
+
+// Mic band/chalu: girta sur = band, chadhta sur = chalu. Server ko bhi batao (app sync).
+void setMicMuted(bool m, bool tellServer) {
+  bool changed = (m != g_micMuted);
+  g_micMuted = m;
+  prefs.putBool("micmute", m);
+  Serial.printf("[MIC] %s\n", m ? "MUTED (wake word off)" : "on");
+  if (changed && g_state == ST_IDLE) { // bolte waqt tone nahi (reply audio se takraav)
+    float scale = max(g_volume, 25) / 100.0f;
+    playTone(m ? 660.0f : 440.0f, 90, 9000.0f * scale);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    playTone(m ? 440.0f : 660.0f, 120, 9000.0f * scale);
+  }
+  if (tellServer && wsConnected) {
+    JsonDocument d;
+    d["type"] = "mute";
+    d["muted"] = m;
+    sendJson(d);
+  }
+}
+
 void printHelp() {
   Serial.println("Commands:  b = beep   + / - = awaaz   G / g = gate zyada/kam "
                  "(0 = gate off)");
@@ -753,6 +790,8 @@ void printHelp() {
                  "= mic meter on/off   t = motor test");
   Serial.println("           F<secret> = factory secret save karo (register "
                  "ke liye)   BOOT 8 s = factory reset");
+  Serial.println("           BOOT chhota press = mic mute/unmute (alarm baj raha ho "
+                 "to alarm band)   BOOT 3 s = Wi-Fi setup");
 }
 
 // ===================== HW-627 (DRV8833) Motors =====================
@@ -1149,10 +1188,17 @@ void stopPlayback() {
 
 // ===================== Conversation =====================
 void startTurn(bool isFollowup = false) {
-  if (!wsConnected) {
-    Serial.println("[TURN] Server se connected nahi - offline");
+  if (g_micMuted) {
+    Serial.println("[TURN] Mic muted - ignore (BOOT chhota press = mic on)");
+    playTone(330.0f, 120, 6000.0f);
     scheduleSrRearm(500);
-    // TODO: offline clip bajao: "I'm offline right now..."
+    return;
+  }
+  if (!wsConnected) {
+    Serial.println("[TURN] Server se connected nahi - offline clip");
+    if (!isFollowup)
+      playClip(OFFLINE_CLIP, OFFLINE_CLIP_LEN);
+    scheduleSrRearm(500);
     return;
   }
 
@@ -1290,9 +1336,10 @@ void handleText(uint8_t *payload, size_t len) {
     otaConfirm();
     g_owner = (const char *)(doc["owner"] | "");
     g_volume = constrain((int)(doc["volume"] | g_volume), 0, 100);
+    if (!doc["muted"].isNull() && (bool)doc["muted"] != g_micMuted)
+      setMicMuted((bool)doc["muted"], false); // app wala haal maano
     Serial.printf("[LOGIN] OK. Owner=%s volume=%d%%\n", g_owner.c_str(),
                   g_volume);
-    // TODO: NVS cache mein save karo
 
   } else if (!strcmp(type, "thinking")) {
     if (turn == g_turn && g_state == ST_WAIT_REPLY) {
@@ -1353,22 +1400,12 @@ void handleText(uint8_t *payload, size_t len) {
     Serial.printf("[EYES] %s x%d\n", (const char *)(doc["action"] | ""),
                   (int)(doc["times"] | 1));
 
-  } else if (!strcmp(type, "alarm_set")) {
-    Serial.printf("[ALARM] set id=%s at=%s\n", (const char *)(doc["id"] | ""),
-                  (const char *)(doc["at"] | ""));
-    // TODO: NVS + RTC mein save
-
-  } else if (!strcmp(type, "alarm_delete")) {
-    Serial.printf("[ALARM] delete id=%s\n", (const char *)(doc["id"] | ""));
-
   } else if (!strcmp(type, "config")) {
     if (!doc["volume"].isNull())
       g_volume = constrain((int)doc["volume"], 0, 100);
+    if (!doc["muted"].isNull())
+      setMicMuted((bool)doc["muted"], false);
     Serial.printf("[CONFIG] volume=%d%%\n", g_volume);
-
-  } else if (!strcmp(type, "ota")) {
-    Serial.printf("[OTA] version %s available (abhi skip)\n",
-                  (const char *)(doc["version"] | ""));
   }
   // Baaki unknown type: chup-chaap ignore (document ka rule)
 }
@@ -1388,6 +1425,7 @@ void loadCreds() {
   g_factorySecret = prefs.getString("fsecret", "");
   g_token = prefs.getString("token", "");
   g_resetPending = prefs.getBool("reset", false);
+  g_micMuted = prefs.getBool("micmute", false);
   g_wssid = prefs.getString("wssid", "");
   g_wpass = prefs.getString("wpass", "");
   if (!g_wssid.length() && strcmp(WIFI_SSID, "YOUR_WIFI_NAME")) {
@@ -1480,6 +1518,8 @@ void factoryReset() {
   g_alarmCount = 0; // naye owner ke liye saaf
   g_ringUntil = 0;
   prefs.remove("alarms");
+  g_micMuted = false;
+  prefs.remove("micmute");
   if (!g_factorySecret.length()) {
     Serial.println("[RESET] Factory secret nahi (dev robot) - sirf local reset");
     g_beepReq = true;
@@ -1715,6 +1755,8 @@ void checkResetButton() {
       Serial.println("[ALARM] Band");
     } else if (pressedAt && !fired && millis() - pressedAt >= WIFI_HOLD_MS) {
       portalStart(10UL * 60 * 1000); // 3-8 s hold = Wi-Fi badlo (10 min)
+    } else if (pressedAt && !fired && millis() - pressedAt >= 50) {
+      setMicMuted(!g_micMuted, true); // chhota press = mic band/chalu
     }
     pressedAt = 0;
     fired = false;

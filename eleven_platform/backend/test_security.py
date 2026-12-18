@@ -434,4 +434,11 @@ assert c.request("DELETE", "/api/tenant", json={"password": "another-123"}, head
 assert db.get_tenant_by_id(dt) is None and db.list_memories(dt) == [] and not db.list_devices(dt)
 assert c.post("/api/auth/login", json={"email": "del@x.in", "password": "another-123"}).status_code == 401
 
+# Mic mute by voice reaches the robot
+ws.sent.clear()
+with db.get_conn() as conn:
+    conn.execute("INSERT OR IGNORE INTO devices (device_id, tenant_id, name, device_token) VALUES ('PR-TOOLS', ?, 'T', ?)", (boss_tid, "z" * 40))
+assert "Microphone off" in tool("mute_mic", {}) and ws.sent[-1] == {"type": "config", "muted": True}
+assert [d for d in db.list_devices(boss_tid) if d["device_id"] == "PR-TOOLS"][0]["muted"] == 1
+
 print("all security checks passed")
