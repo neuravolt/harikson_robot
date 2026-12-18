@@ -125,3 +125,19 @@ Say each after the wake word:
 - [ ] Admin → Give 7 free days to an account → it shows active
 - [ ] Admin → Refund a test payment → status refunded, days removed, refund visible in Cashfree
 - [ ] Cashfree dashboard → Webhooks: test delivery to /v1/cashfree/webhook returns 200
+
+## 12. Memory Vault and Convocation (two accounts in one circle)
+
+- [ ] Circle → 📸 Memory Vault → add a photo with caption and date → the other account sees it under that month
+- [ ] Add a video (under 50 MB) and record a voice note in the browser → both play
+- [ ] Write a note → shows as text; comment and react ❤️ from the other account
+- [ ] Time capsule: pick a date next week → the other account sees only "opens on …", no content
+- [ ] Archive hides an item; "Show archived" brings it back
+- [ ] Delete → it moves to Recently deleted → Restore works
+- [ ] 🔊 On robot: a voice note plays on the robot; a photo/note is read out
+- [ ] Download all → zip with the files and memories.csv
+- [ ] Leave the circle → what you shared stays for the others
+- [ ] Message to the future (a few minutes ahead) → delivered to everyone at that time; Cancel works
+- [ ] Add a birthday for today → at 9 am every member's robot announces it
+- [ ] Poll: create, vote, change vote, results in %; others get a "New poll" message
+- [ ] Robot: "Tell our college story" → short story from captions; "Play a memory from College Gang"
