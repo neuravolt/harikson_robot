@@ -99,3 +99,13 @@ Every push to `main` that passes CI deploys automatically: GitHub logs in with t
 Manual deploy: `ssh root@187.127.148.197 harikson-deploy`. Logs: `pm2 logs harikson`.
 After editing `/etc/harikson.env`: `pm2 restart harikson --update-env`.
 
+## Speech providers (super admin)
+
+Admin page → Speech. Google listening and Edge voices are free and stay the default.
+Paid options need a key in `/etc/harikson.env`, then `pm2 restart harikson`:
+
+- `DEEPGRAM_API_KEY`: Deepgram listening (faster). `DEEPGRAM_MODEL` optional, default `nova-2`.
+- `OPENAI_API_KEY`: OpenAI listening and/or OpenAI voice (`OPENAI_STT_MODEL`, `OPENAI_TTS_MODEL` optional).
+
+A paid provider that fails falls back to the free one. Hindi: an owner who picks a Hindi voice
+(Swara or Madhur) in Personalize is heard and answered in Hindi.

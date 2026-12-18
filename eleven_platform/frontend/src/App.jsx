@@ -27,7 +27,7 @@ export default function App() {
   const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
   const [llmChecks, setLlmChecks] = useState(null)
   const [checking, setChecking] = useState(false)
-  const [adm, setAdm] = useState({ overview: null, robots: [], users: [], releases: [] })
+  const [adm, setAdm] = useState({ overview: null, robots: [], users: [], releases: [], speech: null })
   const [fw, setFw] = useState({ file: null, version: '' })
   const [factoryIds, setFactoryIds] = useState('')
   const [factoryOut, setFactoryOut] = useState(null)
@@ -113,10 +113,11 @@ export default function App() {
 
   async function loadAdmin() {
     try {
-      const [ov, rb, us, fwl] = await Promise.all([
+      const [ov, rb, us, fwl, sp] = await Promise.all([
         req('/api/admin/overview'), req('/api/admin/robots'), req('/api/admin/users'), req('/api/admin/firmware'),
+        req('/api/admin/speech'),
       ])
-      setAdm({ overview: ov, robots: rb.robots, users: us.users, releases: fwl.releases })
+      setAdm({ overview: ov, robots: rb.robots, users: us.users, releases: fwl.releases, speech: sp })
     } catch (e) { notify(e.message) }
   }
   useEffect(() => { if (tab === 'admin' && isAdmin) loadAdmin() }, [tab, isAdmin])
@@ -494,11 +495,12 @@ export default function App() {
             <input value={settings.owner_name} onChange={e => setSettings({ ...settings, owner_name: e.target.value })} />
             <label>Home City (Default Weather)</label>
             <input value={settings.home_city} onChange={e => setSettings({ ...settings, home_city: e.target.value })} />
-            <label>Neural Voice</label>
+            <label>Voice &amp; Language</label>
             <select value={settings.tts_voice} onChange={e => setSettings({ ...settings, tts_voice: e.target.value })}>
               <option value="en-IN-NeerjaNeural">Neerja (Indian English)</option>
               <option value="en-IN-PrabhatNeural">Prabhat (Indian English Male)</option>
-              <option value="hi-IN-SwaraNeural">Swara (Hindi / Hinglish)</option>
+              <option value="hi-IN-SwaraNeural">Swara (Hindi: robot listens and replies in Hindi)</option>
+              <option value="hi-IN-MadhurNeural">Madhur (Hindi Male: listens and replies in Hindi)</option>
               <option value="en-US-AriaNeural">Aria (US English)</option>
             </select>
             <label>Custom AI Persona / Rules</label>
@@ -584,6 +586,41 @@ export default function App() {
                 </table>
               )}
             </div>
+          </div>
+        )}
+
+        {tab === 'admin' && isAdmin && adm.speech && (
+          <div className="card" style={{ marginTop: 18 }}>
+            <div className="card-title"><h3>Speech</h3><span className="badge accent">all robots</span></div>
+            <p className="muted">Free providers are the default. A paid one that fails falls back to the free one. Owners pick Hindi or English by their voice in Personalize.</p>
+            <div className="grid-2">
+              <div>
+                <label>Speech to text (listening)</label>
+                <select value={adm.speech.stt} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, stt: e.target.value } })}>
+                  {adm.speech.stt_providers.map(p => <option key={p.name} value={p.name}>
+                    {{ google: 'Google (free)', deepgram: 'Deepgram (paid, faster)', openai: 'OpenAI (paid)' }[p.name]}{p.key_set ? '' : ' (no key on server)'}</option>)}
+                </select>
+              </div>
+              <div>
+                <label>Text to speech (robot voice)</label>
+                <select value={adm.speech.tts} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, tts: e.target.value } })}>
+                  {adm.speech.tts_providers.map(p => <option key={p.name} value={p.name}>
+                    {{ edge: 'Microsoft Edge voices (free, owner picks)', openai: 'OpenAI voice (paid, same for all)' }[p.name]}{p.key_set ? '' : ' (no key on server)'}</option>)}
+                </select>
+                {adm.speech.tts === 'openai' && (<>
+                  <label>OpenAI voice</label>
+                  <select value={adm.speech.openai_voice} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, openai_voice: e.target.value } })}>
+                    {adm.speech.openai_voices.map(v => <option key={v} value={v}>{v}</option>)}
+                  </select>
+                </>)}
+              </div>
+            </div>
+            <button className="btn" style={{ marginTop: 12 }} onClick={async () => {
+              try {
+                const sp = await req('/api/admin/speech', { method: 'PUT', body: JSON.stringify({ stt: adm.speech.stt, tts: adm.speech.tts, openai_voice: adm.speech.openai_voice }) })
+                setAdm({ ...adm, speech: sp }); notify('Speech settings saved')
+              } catch (e) { notify(e.message) }
+            }}>Save Speech Settings</button>
           </div>
         )}
 

@@ -23,18 +23,17 @@ import time
 import urllib.parse
 import wave
 
-import edge_tts
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import jwt
 import numpy as np
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import requests
 
 import llm
-import speech_recognition as sr
+import speech
 
 import db
 
@@ -65,8 +64,6 @@ ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("HARIKSON_ADMIN_EMAILS
 MAX_TEXT_BYTES = 8 * 1024           # one JSON control message
 MAX_TURN_AUDIO_BYTES = 30 * RATE * 2  # 30 s of PCM16 per turn (robot max is 25 s)
 
-STT_LANG = os.environ.get("STT_LANG", "en-IN")
-EDGE_RATE = os.environ.get("EDGE_RATE", "+10%")
 FALLBACK_SAY_VOICE = os.environ.get("TTS_VOICE", "Tara")
 GREETING_TEXT = "Hello, I am Harikson, how may I help you?"
 ASK_SONG_TEXT = "Which song would you like me to play?"
@@ -90,7 +87,7 @@ GOODBYE_PHRASES = {
     "go to sleep", "sleep", "so jao", "thats all", "that is all", "nothing else", "i am done", "im done",
 }
 
-TTS_CACHE: dict[tuple[str, str], bytes] = {}
+TTS_CACHE: dict[tuple, bytes] = {}
 ACTIVE_DEVICES: dict[str, dict] = {}  # device_id -> {"ws": WebSocket, "state": dict}
 PENDING_DEVICES: dict[str, dict] = {}  # registered robots waiting to be paired: device_id -> {"ws": ...}
 
@@ -143,15 +140,14 @@ async def tts_pcm_async(text: str, voice: str = "en-IN-NeerjaNeural") -> bytes:
     clean = _clean_tts_text(text)
     if not clean:
         return b""
-    key = (clean, voice)
+    cfg = speech_config()
+    key = (clean, voice, cfg["tts"], cfg["openai_voice"])
     if key in TTS_CACHE:
         return TTS_CACHE[key]
     try:
-        comm = edge_tts.Communicate(clean, voice, rate=EDGE_RATE)
         mp3 = bytearray()
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                mp3.extend(chunk["data"])
+        async for chunk in speech.mp3_stream(clean, voice, cfg):
+            mp3.extend(chunk)
         if mp3:
             res = await asyncio.to_thread(
                 subprocess.run,
@@ -199,17 +195,15 @@ def prepare_audio_for_stt(pcm: bytes) -> bytes | None:
     return out.getvalue()
 
 
-def stt_sync(pcm: bytes) -> str:
+def speech_config() -> dict:
+    return speech.config(db.get_setting("speech", {}))
+
+
+def stt_sync(pcm: bytes, voice: str = "en-IN-NeerjaNeural") -> str:
     wav_bytes = prepare_audio_for_stt(pcm)
     if not wav_bytes:
         return ""
-    rec = sr.Recognizer()
-    with sr.AudioFile(io.BytesIO(wav_bytes)) as src:
-        audio = rec.record(src)
-    try:
-        return rec.recognize_google(audio, language=STT_LANG).strip()
-    except Exception:
-        return ""
+    return speech.transcribe(wav_bytes, speech.language(voice), speech_config())
 
 
 def fetch_weather_sync(text: str, default_city: str = "Delhi") -> str | None:
@@ -246,10 +240,15 @@ def _extract_song_query(text: str) -> str | None:
     if re.search(r"\b(?:how|what|why|when|where)\b.*\bto\s+play\b", clean, flags=re.I):
         return None
     m = re.search(r"\b(?:please\s+)?play(?:\s+me)?\s+(.+?)(?:\s+(?:on|in)\s+youtube)?$", clean, flags=re.I)
+    if not m:  # Hindi / Hinglish: "Arijit Singh ka gaana bajao", "भजन सुनाओ"
+        m = re.search(r"^(.*?)\s*(?:(?:ka|ki|के|का|की)\s+)?(?:gaana|gana|gaane|song|गाना|गाने|गीत)?\s*"
+                      r"(?:bajao|chalao|sunao|lagao|बजाओ|चलाओ|सुनाओ|लगाओ)(?:\s+(?:na|do|दो|ना))?$", clean, flags=re.I)
+        if m and not m.group(1).strip():
+            return ""
     if not m:
         return None
     song = m.group(1).strip(" .,!?")
-    low = re.sub(r"[^a-z0-9 ]", "", song.lower()).strip()
+    low = re.sub(r"[^\w ]", "", song.lower()).strip()
     if low in {"music", "a song", "song", "songs", "some music", "some songs", "a music", "youtube", ""}:
         return ""
     return song
@@ -295,7 +294,10 @@ def _system_prompt(tenant: dict, volume: int | None = None) -> str:
         extra += f" Persona: {tenant['persona_prompt']}."
     return (
         f"You are Harikson, a warm natural voice assistant like Alexa. Current local time in India: {now_str}.{extra} "
-        "Always reply in simple, natural English in 1 to 2 short spoken sentences with no markdown or symbols. "
+        + ("Always reply in natural, simple spoken Hindi written in Devanagari script (English words people "
+           "normally say in English may stay) " if speech.language(tenant.get("tts_voice", "")) == "hi-IN"
+           else "Always reply in simple, natural English ")
+        + "in 1 to 2 short spoken sentences with no markdown or symbols. "
         "Use conversation history to understand follow-up questions and pronouns. "
         "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures and live weather. "
         "Never say you did one of these without calling its tool. When you call a tool, do not describe the action "
@@ -476,7 +478,7 @@ def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict,
                 continue
             buf += delta
             while True:
-                m = re.match(r"^(.*?[.!?](?:\s+|$))(.*)$", buf, flags=re.S)
+                m = re.match(r"^(.*?[.!?।](?:\s+|$))(.*)$", buf, flags=re.S)
                 if not m:
                     break
                 s = m.group(1).strip()
@@ -527,13 +529,11 @@ async def stream_tts_pipe(ws: WebSocket, turn: int, text: str, voice: str, state
 
     async def feed_mp3():
         try:
-            comm = edge_tts.Communicate(clean, voice, rate=EDGE_RATE)
-            async for ch in comm.stream():
+            async for ch in speech.mp3_stream(clean, voice, speech_config()):
                 if state["turn"] != turn:
                     break
-                if ch["type"] == "audio":
-                    proc.stdin.write(ch["data"])
-                    await proc.stdin.drain()
+                proc.stdin.write(ch)
+                await proc.stdin.drain()
         except Exception:
             pass
         finally:
@@ -720,7 +720,7 @@ class ControlBody(BaseModel):
 class SettingsBody(BaseModel):
     owner_name: str
     home_city: str
-    tts_voice: str = "en-IN-NeerjaNeural"
+    tts_voice: str = Field("en-IN-NeerjaNeural", pattern=r"^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$")
     persona_prompt: str = ""
 
 
@@ -853,6 +853,36 @@ async def api_admin_llm_check(body: LlmCheckBody, _: dict = Depends(require_admi
 
 class LostBody(BaseModel):
     lost: bool
+
+
+class SpeechBody(BaseModel):
+    stt: str
+    tts: str
+    openai_voice: str = "shimmer"
+
+
+def speech_status() -> dict:
+    return {**speech_config(), "openai_voices": list(speech.OPENAI_VOICES),
+            "stt_providers": [{"name": p, "key_set": speech.key_set(p)} for p in speech.STT_PROVIDERS],
+            "tts_providers": [{"name": p, "key_set": speech.key_set(p)} for p in speech.TTS_PROVIDERS]}
+
+
+@app.get("/api/admin/speech")
+def api_admin_speech(_: dict = Depends(require_admin)):
+    return speech_status()
+
+
+@app.put("/api/admin/speech")
+def api_admin_speech_set(body: SpeechBody, ten: dict = Depends(require_admin)):
+    if body.stt not in speech.STT_PROVIDERS or body.tts not in speech.TTS_PROVIDERS or body.openai_voice not in speech.OPENAI_VOICES:
+        raise HTTPException(status_code=400, detail="Unknown speech provider or voice")
+    for p in (body.stt, body.tts):
+        if not speech.key_set(p):
+            raise HTTPException(status_code=400, detail=f"Add {speech.KEY_ENV[p]} to the server first")
+    db.set_setting("speech", body.model_dump())
+    TTS_CACHE.clear()
+    log.warning("speech set to %s / %s by super admin %s", body.stt, body.tts, ten["email"])
+    return speech_status()
 
 
 @app.get("/api/admin/overview")
@@ -1176,7 +1206,7 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
         await ws.send_text(json.dumps({"type": "turn_end", "turn": turn}))
         return
 
-    text = await asyncio.to_thread(stt_sync, pcm)
+    text = await asyncio.to_thread(stt_sync, pcm, voice)
     log.info("%s turn %s: heard %d chars", did, turn, len(text or ""))
     log.debug("%s turn %s: STT %r", did, turn, text)
     if state["turn"] != turn:

@@ -328,4 +328,24 @@ assert up(b"\xe9" + b"x" * 100, nxt).status_code == 400        # not higher than
 assert c.get("/api/admin/firmware", headers=BOSS).json()["releases"][0]["version"] == nxt
 os.remove(os.path.join(db.RELEASES_DIR, f"{nxt}.bin"))
 
+# Speech providers: admin only, key needed, paid failure falls back to free
+import speech  # noqa: E402
+assert c.get("/api/admin/speech", headers=A).status_code == 403
+assert c.get("/api/admin/speech", headers=BOSS).json()["stt"] == "google"
+os.environ.pop("DEEPGRAM_API_KEY", None)
+assert c.put("/api/admin/speech", json={"stt": "deepgram", "tts": "edge"}, headers=BOSS).status_code == 400  # no key
+assert c.put("/api/admin/speech", json={"stt": "x", "tts": "edge"}, headers=BOSS).status_code == 400
+os.environ["DEEPGRAM_API_KEY"] = "test-not-real"
+r = c.put("/api/admin/speech", json={"stt": "deepgram", "tts": "edge", "openai_voice": "coral"}, headers=BOSS)
+assert r.status_code == 200 and r.json()["stt"] == "deepgram"
+calls = []
+speech._deepgram = lambda wav, lang: (_ for _ in ()).throw(RuntimeError("down"))
+speech._google = lambda wav, lang: calls.append(lang) or "hello"
+assert speech.transcribe(b"wav", "hi-IN", server.speech_config()) == "hello" and calls == ["hi-IN"]
+assert "Devanagari" in server._system_prompt({**boss, "tts_voice": "hi-IN-SwaraNeural"})
+assert "Devanagari" not in server._system_prompt(boss)
+assert server._extract_song_query("अरिजीत सिंह का गाना बजाओ") == "अरिजीत सिंह"
+assert server._extract_song_query("gaana bajao") == ""
+c.put("/api/admin/speech", json={"stt": "google", "tts": "edge"}, headers=BOSS)
+
 print("all security checks passed")
