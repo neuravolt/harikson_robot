@@ -56,10 +56,17 @@ Server sends `ota` after login if a newer release exists. The robot downloads it
 restarts. The new firmware must reach the server (welcome or pairing code) within 5 minutes,
 or the bootloader rolls back. Publishing: see `eleven_platform/DEPLOY_HARIKSON.md`.
 
+## Alarms (work without internet)
+The server sends the robot its next 20 alarms at login and whenever one is added, deleted or
+fires; the robot saves them in NVS. Online at alarm time: the server speaks the alarm.
+Offline: the robot beeps every 2 s for 60 s; a short BOOT press stops it. Daily alarms move to
+the next day. Time comes from SNTP (no RTC): after a power cut the robot needs Wi-Fi once
+before it can ring; alarms more than 10 min late are skipped. Factory reset clears them.
+
 ## BOOT-button factory reset
 Hold BOOT 8 s while running: token deleted, volume 70, 1 s beep, re-registers with
 `reset: true` (server removes owner, their alarms/routines/mesh nodes). Kept: factory secret,
-Wi-Fi (still hard-coded). Holding BOOT at power-on enters flash mode instead.
+Wi-Fi (`secrets.h`). Holding BOOT at power-on enters flash mode instead.
 
 ## Open items
 - Compile with `USE_TLS 1` and check "Sketch uses …" is under 85% of 6 MB (5.35 MB)

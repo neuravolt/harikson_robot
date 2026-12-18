@@ -485,6 +485,17 @@ async def stream_tts_pipe(ws: WebSocket, turn: int, text: str, voice: str, state
     return state["turn"] == turn
 
 
+async def push_alarms(device_id: str) -> None:
+    """Send the robot its upcoming alarms (it saves them and rings offline)."""
+    live = ACTIVE_DEVICES.get(device_id)
+    if not live:
+        return  # sent at its next login
+    try:
+        await live["ws"].send_text(json.dumps({"type": "alarms", "items": db.robot_alarms(device_id)}))
+    except Exception as exc:
+        log.warning("alarm list to %s failed: %s", device_id, exc)
+
+
 async def push_tts_to_device(device_id: str, text: str, gesture: str | None = None, follow_up: bool = False) -> bool:
     entry = ACTIVE_DEVICES.get(device_id)
     if not entry:
@@ -539,6 +550,7 @@ async def automation_loop() -> None:
                     "SELECT * FROM alarms WHERE enabled = 1 AND fired = 0 AND trigger_at <= ?",
                     (now_ts,),
                 ).fetchall()
+                changed = {a["device_id"] for a in due_alarms}
                 for alm in due_alarms:
                     alm = dict(alm)
                     if alm["repeat_daily"]:
@@ -555,6 +567,8 @@ async def automation_loop() -> None:
                     "SELECT * FROM routines WHERE enabled = 1 AND trigger_time = ? AND last_run_date != ?",
                     (hhmm, today),
                 ).fetchall()
+                for d in changed:
+                    asyncio.create_task(push_alarms(d))
                 for rtn in due_routines:
                     rdict = dict(rtn)
                     rdict["actions"] = json.loads(rdict.pop("actions_json", "[]"))
@@ -807,15 +821,19 @@ def api_list_alarms(ten: dict = Depends(get_current_tenant)):
 
 
 @app.post("/api/alarms")
-def api_create_alarm(body: AlarmBody, ten: dict = Depends(get_current_tenant)):
+async def api_create_alarm(body: AlarmBody, ten: dict = Depends(get_current_tenant)):
     require_device(ten, body.device_id)
     trig = body.trigger_at or (int(time.time()) + (body.seconds_from_now or 60))
-    return {"alarm": db.create_alarm(ten["tenant_id"], body.device_id, body.kind, body.label, trig, body.repeat_daily)}
+    alarm = db.create_alarm(ten["tenant_id"], body.device_id, body.kind, body.label, trig, body.repeat_daily)
+    await push_alarms(body.device_id)
+    return {"alarm": alarm}
 
 
 @app.delete("/api/alarms/{alarm_id}")
-def api_delete_alarm(alarm_id: str, ten: dict = Depends(get_current_tenant)):
-    db.delete_alarm(ten["tenant_id"], alarm_id)
+async def api_delete_alarm(alarm_id: str, ten: dict = Depends(get_current_tenant)):
+    did = db.delete_alarm(ten["tenant_id"], alarm_id)
+    if did:
+        await push_alarms(did)
     return {"ok": True}
 
 
@@ -939,6 +957,7 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
         unit = m_timer.group(2)
         secs = val * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
         db.create_alarm(tid, did, "timer", f"{val} {unit}", int(time.time()) + secs)
+        await push_alarms(did)
         reply = f"Timer set for {val} {unit}."
         db.add_conversation(tid, did, question, reply, "timer")
         await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
@@ -1133,6 +1152,7 @@ async def device_ws(ws: WebSocket):
                 db.update_device_telemetry(did, online=True, fw=str(m.get("fw") or "0.1.0"))
                 ten = db.get_tenant_by_id(dev["tenant_id"]) or {"owner_name": "Prabhu"}
                 await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"]}))
+                await push_alarms(did)
                 offer = ota_offer(str(m.get("fw") or "0.1.0"))
                 if offer:
                     log.info("offering OTA %s to %s (has %s)", offer["version"], did, m.get("fw"))

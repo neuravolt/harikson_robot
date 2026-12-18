@@ -25,6 +25,7 @@
     - Opus codec  (abhi raw PCM 16-bit 16 kHz mono, 640 bytes = 20 ms per binary
   frame)
     - Echo cancel / beamforming, RTC alarms
+  (Alarms: server list NVS mein, offline ho to robot khud beep; BOOT press = band)
   (OTA: server "ota" -> download, SHA-256 check, 5 min mein confirm warna rollback)
   (/v1/register + NVS token ab hai: Serial "F<factory secret>")
 
@@ -546,6 +547,20 @@ String g_otaVersion, g_otaPath, g_otaSha;
 size_t g_otaSize = 0;
 bool g_pendingVerify = false; // naya firmware, server se confirm baaki
 void otaConfirm();
+
+// Alarms: server list bhejta hai, NVS mein save. Online = server bolta hai,
+// offline = robot khud beep karta hai. Time SNTP se (RTC nahi hai).
+#define MAX_ALARMS 20
+struct Alarm {
+  char id[24];
+  char label[41];
+  uint32_t at; // unix seconds
+  bool daily;
+};
+Alarm g_alarms[MAX_ALARMS];
+int g_alarmCount = 0;
+uint32_t g_ringUntil = 0; // millis() tak beep (0 = band)
+void alarmsSet(JsonArrayConst items, bool save);
 
 // BOOT button (GPIO 0, dabane pe LOW): 8 s daba ke rakho = factory reset
 #define RESET_BTN GPIO_NUM_0
@@ -1255,7 +1270,10 @@ void handleText(uint8_t *payload, size_t len) {
   int turn = doc["turn"] | -1;
   Serial.printf("[RX] %.*s\n", (int)len, (const char *)payload);
 
-  if (!strcmp(type, "ota")) {
+  if (!strcmp(type, "alarms")) {
+    alarmsSet(doc["items"].as<JsonArrayConst>(), true);
+
+  } else if (!strcmp(type, "ota")) {
     g_otaVersion = (const char *)(doc["version"] | "");
     g_otaPath = (const char *)(doc["path"] | "");
     g_otaSha = (const char *)(doc["sha256"] | "");
@@ -1458,6 +1476,9 @@ void factoryReset() {
   }
   g_volume = 70;
   g_owner = "";
+  g_alarmCount = 0; // naye owner ke liye saaf
+  g_ringUntil = 0;
+  prefs.remove("alarms");
   if (!g_factorySecret.length()) {
     Serial.println("[RESET] Factory secret nahi (dev robot) - sirf local reset");
     g_beepReq = true;
@@ -1588,6 +1609,89 @@ void otaLoop() {
   // fail: WebSocket khud reconnect karega, server agli baar phir offer karega
 }
 
+// ===================== Alarms (offline) =====================
+void alarmsSave() {
+  JsonDocument d;
+  JsonArray a = d.to<JsonArray>();
+  for (int i = 0; i < g_alarmCount; i++) {
+    JsonObject o = a.add<JsonObject>();
+    o["id"] = g_alarms[i].id;
+    o["label"] = g_alarms[i].label;
+    o["at"] = g_alarms[i].at;
+    o["daily"] = g_alarms[i].daily;
+  }
+  String out;
+  serializeJson(d, out);
+  prefs.putString("alarms", out);
+}
+
+void alarmsSet(JsonArrayConst items, bool save) {
+  g_alarmCount = 0;
+  for (JsonObjectConst o : items) {
+    if (g_alarmCount >= MAX_ALARMS)
+      break;
+    Alarm &a = g_alarms[g_alarmCount];
+    strlcpy(a.id, o["id"] | "", sizeof(a.id));
+    strlcpy(a.label, o["label"] | "", sizeof(a.label));
+    a.at = o["at"] | (uint32_t)0;
+    a.daily = o["daily"] | false;
+    if (a.at)
+      g_alarmCount++;
+  }
+  if (save)
+    alarmsSave();
+  Serial.printf("[ALARM] %d alarm(s) saved\n", g_alarmCount);
+}
+
+void alarmsLoad() {
+  JsonDocument d;
+  if (!deserializeJson(d, prefs.getString("alarms", "[]")))
+    alarmsSet(d.as<JsonArrayConst>(), false);
+}
+
+void alarmLoop() {
+  static uint32_t lastCheck = 0;
+  // Ringing: har 2 s beep, 60 s tak (BOOT chhota press = band)
+  if (g_ringUntil) {
+    static uint32_t lastBeep = 0;
+    if ((int32_t)(millis() - g_ringUntil) >= 0) {
+      g_ringUntil = 0;
+    } else if (millis() - lastBeep >= 2000 && g_state == ST_IDLE) {
+      lastBeep = millis();
+      g_beepReq = true;
+    }
+  }
+  if (millis() - lastCheck < 1000)
+    return;
+  lastCheck = millis();
+  time_t now = time(nullptr);
+  if (now < 1700000000)
+    return; // SNTP time abhi nahi mila (power ke baad bina Wi-Fi)
+  bool online = wsConnected && g_welcomed;
+  bool changed = false;
+  for (int i = 0; i < g_alarmCount;) {
+    Alarm &a = g_alarms[i];
+    if ((uint32_t)now < a.at) {
+      i++;
+      continue;
+    }
+    if (!online && (uint32_t)now - a.at < 600) { // 10 min se purana = skip
+      Serial.printf("[ALARM] %s - offline, khud ring\n", a.label);
+      g_ringUntil = millis() + 60000;
+    }
+    changed = true;
+    if (a.daily) {
+      while (a.at <= (uint32_t)now)
+        a.at += 86400;
+      i++;
+    } else {
+      g_alarms[i] = g_alarms[--g_alarmCount];
+    }
+  }
+  if (changed)
+    alarmsSave();
+}
+
 void checkResetButton() {
   static uint32_t pressedAt = 0;
   static bool fired = false;
@@ -1599,6 +1703,10 @@ void checkResetButton() {
       factoryReset();
     }
   } else {
+    if (pressedAt && !fired && g_ringUntil) {
+      g_ringUntil = 0; // chhota press = alarm band
+      Serial.println("[ALARM] Band");
+    }
     pressedAt = 0;
     fired = false;
   }
@@ -1772,6 +1880,7 @@ void setup() {
   Serial.printf("[ID] %s\n", deviceId);
   loadCreds();
   otaCheckBoot();
+  alarmsLoad();
   pinMode(RESET_BTN, INPUT_PULLUP);
 
   micQ = xQueueCreate(25, sizeof(Frame)); // 500 ms
@@ -1814,6 +1923,7 @@ void setup() {
 void loop() {
   checkResetButton();
   otaLoop();
+  alarmLoop();
   // Factory secret hai par token nahi: pehle /v1/register (retry 5s..5min)
   if (!g_token.length() && g_factorySecret.length() &&
       WiFi.status() == WL_CONNECTED &&

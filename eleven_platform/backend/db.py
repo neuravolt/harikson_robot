@@ -473,9 +473,26 @@ def list_alarms(tenant_id: str) -> list[dict]:
         return [dict(r) for r in conn.execute("SELECT * FROM alarms WHERE tenant_id = ? ORDER BY trigger_at ASC", (tenant_id,)).fetchall()]
 
 
-def delete_alarm(tenant_id: str, alarm_id: str) -> None:
+def delete_alarm(tenant_id: str, alarm_id: str) -> str | None:
+    """Returns the robot the alarm was on (to resend its list), None if not found."""
     with get_conn() as conn:
+        row = conn.execute("SELECT device_id FROM alarms WHERE id = ? AND tenant_id = ?", (alarm_id, tenant_id)).fetchone()
         conn.execute("DELETE FROM alarms WHERE id = ? AND tenant_id = ?", (alarm_id, tenant_id))
+        return row["device_id"] if row else None
+
+
+ROBOT_ALARM_MAX = 20  # what the robot keeps in NVS
+
+
+def robot_alarms(device_id: str) -> list[dict]:
+    """Upcoming alarms the robot saves, so it can ring them without internet."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, kind, label, trigger_at, repeat_daily FROM alarms "
+            "WHERE device_id = ? AND enabled = 1 AND fired = 0 ORDER BY trigger_at LIMIT ?",
+            (device_id, ROBOT_ALARM_MAX),
+        ).fetchall()
+    return [{"id": r["id"], "at": r["trigger_at"], "label": r["label"][:40], "kind": r["kind"], "daily": bool(r["repeat_daily"])} for r in rows]
 
 
 def create_routine(tenant_id: str, device_id: str, name: str, trigger_time: str, actions: list[dict]) -> dict:

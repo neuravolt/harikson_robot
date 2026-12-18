@@ -151,6 +151,7 @@ assert offer["version"] == "0.10.0" and offer["size"] == len(image)
 with c.websocket_connect("/v1/device") as ws:
     ws.send_text(json.dumps({"type": "hello", "device_id": "PR-2", "token": new, "fw": "0.1.0"}))
     assert json.loads(ws.receive_text())["type"] == "welcome"
+    assert json.loads(ws.receive_text())["type"] == "alarms"
     assert json.loads(ws.receive_text()) == offer
 get = lambda tok, dev="PR-2", v="0.10.0": c.get(f"/v1/firmware/{v}", headers={"X-Device-Id": dev, "Authorization": f"Bearer {tok}"})  # noqa: E731
 assert get("wrong").status_code == 401
@@ -158,6 +159,29 @@ assert get(new, dev="PR-1").status_code == 401  # someone else's token
 assert get(new, v="0.9.0").status_code == 404  # only the latest is served
 r = get(new)
 assert r.status_code == 200 and hashlib.sha256(r.content).hexdigest() == offer["sha256"]
+
+# Alarms on the robot: list at login, resent when the owner adds or deletes one
+db.RELEASES_DIR = "/nonexistent"  # no OTA offer from here on
+db.add_release("0.0.1", "y" * 64, 1)
+with db.get_conn() as conn:
+    conn.execute("DELETE FROM firmware_releases WHERE version != '0.0.1'")
+with c.websocket_connect("/v1/device") as ws:
+    ws.send_text(json.dumps({"type": "hello", "device_id": "PR-2", "token": new, "fw": "0.1.0"}))
+    assert json.loads(ws.receive_text())["type"] == "welcome"
+    start = json.loads(ws.receive_text())
+    assert start["type"] == "alarms"
+    r = c.post("/api/alarms", json={"device_id": "PR-2", "label": "school " * 20, "trigger_at": 2000000000, "repeat_daily": True}, headers=A)
+    aid = r.json()["alarm"]["id"]
+    items = json.loads(ws.receive_text())["items"]
+    mine = next(i for i in items if i["id"] == aid)
+    assert mine["at"] == 2000000000 and mine["daily"] is True and len(mine["label"]) == 40
+    assert c.delete(f"/api/alarms/{aid}", headers=B).json() == {"ok": True}  # other account: nothing happens
+    assert c.delete(f"/api/alarms/{aid}", headers=A).status_code == 200
+    assert all(i["id"] != aid for i in json.loads(ws.receive_text())["items"])
+db.create_alarm(db.ensure_dev_device("PR-2", new)["tenant_id"], "PR-2", "alarm", "old", 1, False)
+with db.get_conn() as conn:
+    conn.execute("UPDATE alarms SET fired = 1 WHERE label = 'old'")
+assert all(i["label"] != "old" for i in db.robot_alarms("PR-2"))  # fired alarms not sent
 
 # Indexes exist
 with db.get_conn() as conn:
