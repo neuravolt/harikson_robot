@@ -411,3 +411,42 @@ input[type="range"]::-webkit-slider-thumb {
 .admin-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.08); }
 .admin-table td { padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.05); white-space: nowrap; }
 .admin-table .btn { padding: 4px 12px; font-size: 13px; }
+
+/* Light theme: html[data-theme=light], chosen in the sidebar (Auto follows the phone/computer) */
+:root[data-theme="light"] {
+  --bg: #f3f5fa;
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-solid: #ffffff;
+  --surface-2: rgba(241, 245, 249, 0.95);
+  --border: rgba(15, 23, 42, 0.11);
+  --border-glow: rgba(2, 132, 199, 0.4);
+  --text: #0f172a;
+  --muted: #566074;
+  --cyan: #0284c7;
+  --indigo: #4f46e5;
+  --mint: #059669;
+  --amber: #b45309;
+  --rose: #e11d48;
+  color-scheme: light;
+}
+:root[data-theme="light"] body {
+  background:
+    radial-gradient(900px 500px at 85% -10%, rgba(2, 132, 199, 0.08), transparent 60%),
+    radial-gradient(700px 450px at -10% 20%, rgba(79, 70, 229, 0.07), transparent 60%),
+    var(--bg);
+}
+:root[data-theme="light"] .sidebar,
+:root[data-theme="light"] .mobile-nav { background: rgba(255, 255, 255, 0.92); }
+:root[data-theme="light"] .nav-item:hover { background: rgba(15, 23, 42, 0.05); }
+:root[data-theme="light"] .hero-card { background: linear-gradient(135deg, #ffffff, #eef4ff); border-color: rgba(2, 132, 199, 0.25); }
+:root[data-theme="light"] input,
+:root[data-theme="light"] select,
+:root[data-theme="light"] textarea { background: #ffffff; color: var(--text); }
+:root[data-theme="light"] .btn { color: #ffffff; }
+:root[data-theme="light"] .btn.ghost { color: var(--text); }
+:root[data-theme="light"] .btn.danger { color: var(--rose); }
+:root[data-theme="light"] .auth-card,
+:root[data-theme="light"] .card { box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08); }
+:root[data-theme="light"] .admin-table th,
+:root[data-theme="light"] .admin-table td { border-bottom-color: rgba(15, 23, 42, 0.08); }
+:root[data-theme="dark"] { color-scheme: dark; }

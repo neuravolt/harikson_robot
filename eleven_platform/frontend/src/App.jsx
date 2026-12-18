@@ -38,6 +38,25 @@ export default function App() {
   const [memories, setMemories] = useState([])
   const [newMemory, setNewMemory] = useState('')
   const loadMemories = () => req('/api/memories').then(r => setMemories(r.memories)).catch(e => notify(e.message))
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'auto')
+  useEffect(() => {
+    localStorage.setItem('theme', theme)
+    const mq = matchMedia('(prefers-color-scheme: light)')
+    const apply = () => {
+      const t = theme === 'auto' ? (mq.matches ? 'light' : 'dark') : theme
+      document.documentElement.dataset.theme = t
+      document.querySelector('meta[name=theme-color]')?.setAttribute('content', t === 'light' ? '#f3f5fa' : '#050814')
+    }
+    apply(); mq.addEventListener('change', apply)
+    return () => mq.removeEventListener('change', apply)
+  }, [theme])
+  const themePicker = (
+    <select aria-label="Theme" style={{ marginBottom: 8 }} value={theme} onChange={e => setTheme(e.target.value)}>
+            <option value="auto">Theme: Auto</option>
+            <option value="light">Theme: Light</option>
+            <option value="dark">Theme: Dark</option>
+          </select>
+  )
   const [quiet, setQuiet] = useState({ start: '', end: '' })
   const [devEvents, setDevEvents] = useState(null)
   const [editMem, setEditMem] = useState(null)
@@ -259,6 +278,7 @@ export default function App() {
             <div style={{ fontWeight: 600, fontSize: 13 }}>{tenant?.owner_name}</div>
             <div className="muted" style={{ fontSize: 12 }}>{tenant?.home_city} · {tenant?.tts_voice?.split('-')[2] || 'Neerja'}</div>
           </div>
+          {themePicker}
           <button className="btn danger" style={{ width: '100%' }} onClick={logout}>Sign Out</button>
         </div>
       </aside>
@@ -635,6 +655,10 @@ export default function App() {
         {tab === 'settings' && (
           <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
             <div className="card-title"><h3>Account</h3></div>
+            <div className="row" style={{ marginBottom: 12 }}>
+              <div style={{ flex: 1 }}>{themePicker}</div>
+              <button className="btn danger" onClick={logout}>Sign Out</button>
+            </div>
             <label>Change password</label>
             <input type="password" placeholder="Current password" value={pw.current} onChange={e => setPw({ ...pw, current: e.target.value })} />
             <input type="password" style={{ marginTop: 8 }} placeholder="New password (8+ characters)" value={pw.new} onChange={e => setPw({ ...pw, new: e.target.value })} />
