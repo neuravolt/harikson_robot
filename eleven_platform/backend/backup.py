@@ -7,6 +7,7 @@ Daily on the VPS (crontab -e):
 """
 
 import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -32,3 +33,19 @@ print(f"backup: {dest}")
 old = sorted(f for f in os.listdir(out_dir) if f.startswith("eleven-") and f.endswith(".db"))
 for f in old[:-KEEP]:
     os.remove(os.path.join(out_dir, f))
+
+# Vault files never change once written (an id is never reused), so copy only new ones.
+# ponytail: one mirror that also keeps purged files; prune it by hand if the disk fills.
+vault_out = os.path.join(out_dir, "vault")
+copied = 0
+for root, _, files in os.walk(db.VAULT_DIR):
+    for f in files:
+        if f.endswith(".part"):
+            continue
+        src_f = os.path.join(root, f)
+        dst_f = os.path.join(vault_out, os.path.relpath(src_f, db.VAULT_DIR))
+        if not os.path.exists(dst_f):
+            os.makedirs(os.path.dirname(dst_f), mode=0o700, exist_ok=True)
+            shutil.copy2(src_f, dst_f)
+            copied += 1
+print(f"vault: {copied} new files")
