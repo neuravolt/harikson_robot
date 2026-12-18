@@ -1,0 +1,21 @@
+# Secrets and personal data - never commit
+firmware/**/secrets.h
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+chat_memory.json
+turn_*.wav
+*.wav
+.env
+
+# Old firmware copy (has the Wi-Fi password)
+sketch_dec13a_copy_*/
+
+# Build output and caches
+node_modules/
+eleven_platform/frontend/dist/
+__pycache__/
+*.pyc
+build/
+.DS_Store

@@ -1,0 +1,8 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pyjwt>=2.9.0
+edge-tts>=7.0.0
+numpy>=1.26.0
+requests>=2.32.0
+SpeechRecognition>=3.10.0
+yt-dlp>=2026.0.0

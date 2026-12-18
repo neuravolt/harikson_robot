@@ -1,0 +1,61 @@
+# Harikson robot firmware
+
+Sketch: `Prabhu_WS_Client/Prabhu_WS_Client.ino` (Arduino needs the folder name
+to match the .ino name; open the .ino from inside that folder).
+
+## Board settings (Arduino IDE → Tools)
+- Board: ESP32S3 Dev Module, ESP32 core 3.3.12
+- Flash Size: 16MB, PSRAM: OPI PSRAM
+- Partition Scheme: **ESP SR 16M** (keep it; `partitions.csv` next to the sketch overrides the layout)
+- Erase All Flash: **Disabled** (NVS holds the factory secret and token)
+- Library: ArduinoJson v7 (Benoit Blanchon). The WebSockets library is no longer needed.
+
+The ESP32 core folder has `boards.local.txt` raising the size limit for ESP SR 16M
+from 3 MB to 6 MB. A core update removes it; re-create it at
+`~/Library/Arduino15/packages/esp32/hardware/esp32/<version>/boards.local.txt`:
+```
+esp32s3.menu.PartitionScheme.esp_sr_16.upload.maximum_size=6291456
+```
+
+## Partitions (`partitions.csv`)
+| Name | Offset | Size | Use |
+|---|---|---|---|
+| nvs | 0x9000 | 20 KB | factory secret, token, reset flag |
+| otadata | 0xE000 | 8 KB | which app slot boots |
+| app0 / app1 | 0x10000 / 0x610000 | 6 MB each | firmware, OTA |
+| model | 0xC10000 | 3.9 MB | ESP-SR wake-word model (srmodels.bin) |
+| coredump | 0xFF0000 | 64 KB | crash dumps |
+
+## Pins (frozen, tested)
+| Part | Pins |
+|---|---|
+| Mics (I2S) | BCLK 4, WS 5, SD 6 |
+| Speaker MAX98357A | BCLK 12, LRC 13, DIN 14 |
+| Motors DRV8833 | EEP 11, mouth 7/8, hand 9/10 |
+| BOOT button | GPIO 0 |
+
+## Server switch
+`#define USE_TLS` near the top:
+- `0`: local test, `ws://192.168.1.14:8765` (run the backend with `ELEVEN_ALLOW_TEST_TOKEN=1`)
+- `1`: cloud, `wss://harikson.neuravolt.in`, certificate checked against ISRG Root X1 (valid till 2035)
+
+## Robot login
+1. Server: `python3 factory.py PR-XXXXXXXX` (ID from Serial `[ID] PR-...`) prints the factory secret once.
+2. Serial Monitor (line ending: Newline): send `F<secret>`.
+3. The robot calls `/v1/register`, saves its token in NVS, connects, and says a 6-digit pairing code.
+4. Owner enters robot ID + code in the portal.
+
+No factory secret = dev robot, logs in with `test-token` (local server only).
+
+## Serial commands
+`h` help, `F<secret>` save factory secret, plus the existing mic-meter and motor-test keys (see `h`).
+
+## BOOT-button factory reset
+Hold BOOT 8 s while running: token deleted, volume 70, 1 s beep, re-registers with
+`reset: true` (server removes owner, their alarms/routines/mesh nodes). Kept: factory secret,
+Wi-Fi (still hard-coded). Holding BOOT at power-on enters flash mode instead.
+
+## Open items
+- Compile with `USE_TLS 1` and check "Sketch uses …" is under 85% of 6 MB (5.35 MB)
+- Opus audio, OTA with rollback, wake-word accuracy test, echo test
+- Wi-Fi setup (BLE / captive portal) instead of hard-coded SSID/password

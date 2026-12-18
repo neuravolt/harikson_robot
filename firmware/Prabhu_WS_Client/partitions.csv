@@ -1,0 +1,11 @@
+# Harikson 16 MB. Arduino IDE uses this file instead of esp_sr_16.csv
+# (keep Partition Scheme = ESP SR 16M so srmodels.bin is flashed at 0xC10000).
+# SPIFFS removed (unused): two 6 MB app slots for OTA with rollback.
+# nvs stays at 0x9000, so the factory secret and token survive reflashing.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x600000,
+app1,     app,  ota_1,    0x610000, 0x600000,
+model,    data, spiffs,   0xC10000, 0x3E0000,
+coredump, data, coredump, 0xFF0000, 0x10000,

@@ -1,0 +1,25 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build portal (needed for the path-traversal check)
+        working-directory: eleven_platform/frontend
+        run: npm ci && npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install server
+        working-directory: eleven_platform/backend
+        run: pip install -r requirements.txt httpx
+      - name: Security checks
+        working-directory: eleven_platform/backend
+        run: python test_security.py

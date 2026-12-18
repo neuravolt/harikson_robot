@@ -1,0 +1,1169 @@
+"""
+Eleven Cloud / Multi-Tenant Backend (Alexa-style Server + Automation + Mesh + React API)
+
+Run:
+  python3 -m uvicorn server:app --host 0.0.0.0 --port 8765
+"""
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import wave
+
+import edge_tts
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import jwt
+import numpy as np
+from pydantic import BaseModel
+import requests
+import speech_recognition as sr
+
+import db
+
+# ===================== Config =====================
+RATE = 16000
+FRAME_BYTES = 640
+JITTER_FRAMES = 8
+
+IST = ZoneInfo(os.environ.get("ELEVEN_TZ", "Asia/Kolkata"))
+
+logging.basicConfig(
+    level=os.environ.get("ELEVEN_LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+log = logging.getLogger("harikson")
+
+# No hard-coded secrets. Without ELEVEN_JWT_SECRET a random one is used, so
+# logins stop working after a restart (set it on the server).
+JWT_SECRET = os.environ.get("ELEVEN_JWT_SECRET") or secrets.token_urlsafe(32)
+if "ELEVEN_JWT_SECRET" not in os.environ:
+    log.warning("ELEVEN_JWT_SECRET not set - using a random secret; logins reset on restart")
+JWT_ALG = "HS256"
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+if not GEMINI_API_KEY:
+    log.warning("GEMINI_API_KEY not set - AI answers will fail")
+
+MAX_TEXT_BYTES = 8 * 1024           # one JSON control message
+MAX_TURN_AUDIO_BYTES = 30 * RATE * 2  # 30 s of PCM16 per turn (robot max is 25 s)
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_ENDPOINT = os.environ.get(
+    "GEMINI_ENDPOINT",
+    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+)
+GEMINI_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "12"))
+
+STT_LANG = os.environ.get("STT_LANG", "en-IN")
+EDGE_RATE = os.environ.get("EDGE_RATE", "+10%")
+FALLBACK_SAY_VOICE = os.environ.get("TTS_VOICE", "Tara")
+GREETING_TEXT = "Hello, I am Harikson, how may I help you?"
+ASK_SONG_TEXT = "Which song would you like me to play?"
+
+HTTP = requests.Session()
+HTTP.headers.update({"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY})
+
+GREETING_WORDS = {
+    "harikson", "hariksan", "harrison", "eleven", "11", "hello", "hi", "hey", "hlo", "halo", "helo",
+    "hello harikson", "hi harikson", "hey harikson",
+    "hello eleven", "hi eleven", "hey eleven", "hello 11", "hi 11", "hey 11",
+}
+GENERIC_PLAY_PHRASES = {
+    "play", "play it", "play music", "play a song", "play song", "play songs",
+    "play some music", "play youtube", "open youtube", "music", "gaana", "gaana chalao", "song", "songs",
+}
+STOP_MUSIC_PHRASES = {"stop", "stop music", "stop the music", "pause", "band karo", "gaana band karo"}
+GOODBYE_PHRASES = {
+    "bye", "goodbye", "good bye", "bye bye", "byebye",
+    "bye harikson", "goodbye harikson", "good bye harikson",
+    "bye eleven", "goodbye eleven", "good bye eleven",
+    "see you", "see ya", "good night", "goodnight",
+    "go to sleep", "sleep", "so jao", "thats all", "that is all", "nothing else", "i am done", "im done",
+}
+
+TTS_CACHE: dict[tuple[str, str], bytes] = {}
+ACTIVE_DEVICES: dict[str, dict] = {}  # device_id -> {"ws": WebSocket, "state": dict}
+PENDING_DEVICES: dict[str, dict] = {}  # registered robots waiting to be paired: device_id -> {"ws": ...}
+
+
+# ===================== Auth Helpers =====================
+def make_jwt(tenant_id: str, email: str) -> str:
+    payload = {"sub": tenant_id, "email": email, "exp": int(time.time()) + 86400 * 30}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
+
+
+def get_current_tenant(authorization: str | None = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
+        ten = db.get_tenant_by_id(payload["sub"])
+        if not ten:
+            raise HTTPException(status_code=401, detail="Tenant not found")
+        return ten
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+# ===================== Voice / STT / TTS / YouTube =====================
+def _clean_tts_text(text: str) -> str:
+    clean = re.sub(r"[*_`#>\[\]]+", " ", text)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def _say_fallback_sync(clean: str) -> bytes:
+    fd, wav_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        subprocess.run(
+            ["say", "-v", FALLBACK_SAY_VOICE, "-r", "185", "-o", wav_path,
+             f"--data-format=LEI16@{RATE}", "--channels=1", clean],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        with wave.open(wav_path, "rb") as w:
+            return w.readframes(w.getnframes())
+    except Exception:
+        return b""
+    finally:
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
+
+
+async def tts_pcm_async(text: str, voice: str = "en-IN-NeerjaNeural") -> bytes:
+    clean = _clean_tts_text(text)
+    if not clean:
+        return b""
+    key = (clean, voice)
+    if key in TTS_CACHE:
+        return TTS_CACHE[key]
+    try:
+        comm = edge_tts.Communicate(clean, voice, rate=EDGE_RATE)
+        mp3 = bytearray()
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                mp3.extend(chunk["data"])
+        if mp3:
+            res = await asyncio.to_thread(
+                subprocess.run,
+                ["ffmpeg", "-loglevel", "error", "-f", "mp3", "-i", "pipe:0",
+                 "-f", "s16le", "-ar", str(RATE), "-ac", "1", "pipe:1"],
+                input=bytes(mp3), capture_output=True, check=True,
+            )
+            if len(clean) < 120:
+                TTS_CACHE[key] = res.stdout
+            return res.stdout
+    except Exception as exc:
+        log.error("TTS failed: %s", exc)
+    pcm = await asyncio.to_thread(_say_fallback_sync, clean)
+    if len(clean) < 120 and pcm:
+        TTS_CACHE[key] = pcm
+    return pcm
+
+
+def prepare_audio_for_stt(pcm: bytes) -> bytes | None:
+    if len(pcm) < RATE // 2:
+        return None
+    arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    peak = float(np.max(np.abs(arr)))
+    if peak < 250.0:
+        return None
+    active = np.abs(arr) > max(120.0, peak * 0.04)
+    idx = np.flatnonzero(active)
+    if len(idx) == 0:
+        return None
+    pad = int(RATE * 0.15)
+    arr = arr[max(0, int(idx[0]) - pad):min(len(arr), int(idx[-1]) + pad)]
+    if len(arr) < int(RATE * 0.2):
+        return None
+    peak = float(np.max(np.abs(arr)))
+    if 0.0 < peak < 18000.0:
+        arr = np.clip(arr * min(18000.0 / peak, 10.0), -32767.0, 32767.0)
+    sil = np.zeros(int(RATE * 0.2), dtype=np.float32)
+    arr = np.concatenate([sil, arr, sil])
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(arr.astype(np.int16).tobytes())
+    return out.getvalue()
+
+
+def stt_sync(pcm: bytes) -> str:
+    wav_bytes = prepare_audio_for_stt(pcm)
+    if not wav_bytes:
+        return ""
+    rec = sr.Recognizer()
+    with sr.AudioFile(io.BytesIO(wav_bytes)) as src:
+        audio = rec.record(src)
+    try:
+        return rec.recognize_google(audio, language=STT_LANG).strip()
+    except Exception:
+        return ""
+
+
+def _parse_volume_command(text: str, current_vol: int) -> tuple[int, str] | None:
+    low = re.sub(r"\s+", " ", text.lower()).strip()
+    has_vol_word = bool(re.search(r"\b(volume|awaaz|awaz|sound|voice|vol)\b", low))
+    if re.search(r"\b(mute|unmute)\b", low):
+        if "unmute" in low:
+            v = current_vol if current_vol > 0 else 50
+            return v, f"Volume set to {v} percent."
+        return 0, "Volume muted."
+    if not has_vol_word and "%" not in low and "percent" not in low:
+        if not re.search(r"\b(louder|quieter|softer)\b", low):
+            return None
+    m_num = re.search(r"(\d{1,3})\s*(?:%|percent|pratishat)?", low)
+    if m_num:
+        v = max(0, min(100, int(m_num.group(1))))
+        return v, f"Volume set to {v} percent."
+    if re.search(r"\b(full|max|maximum|pura)\b", low):
+        return 100, "Volume set to 100 percent."
+    if re.search(r"\b(zero|off|band|silent)\b", low):
+        return 0, "Volume muted."
+    if re.search(r"\b(badha|badhao|bada|bado|zyada|jyada|up|increase|high|louder|raise|tez)\b", low):
+        v = min(100, current_vol + 15)
+        return v, f"Volume increased to {v} percent."
+    if re.search(r"\b(kam|km|ghata|ghatao|down|decrease|low|lower|softer|quieter|slow|dheere|dhire)\b", low):
+        v = max(5, current_vol - 15)
+        return v, f"Volume decreased to {v} percent."
+    return None
+
+
+def _check_time_date_command(text: str) -> str | None:
+    low = re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+    asks_time = bool(re.search(r"\b(time|baje|samay|clock)\b", low)) and bool(
+        re.search(r"\b(what|whats|tell|current|now|kya|kitne|hua|batao|btado|is)\b", low) or low in {"time", "current time"}
+    )
+    asks_date = bool(re.search(r"\b(date|tarikh|tareekh|day today)\b", low)) and bool(
+        re.search(r"\b(what|whats|tell|today|todays|aaj|which|kya|batao|is)\b", low) or low in {"date", "todays date"}
+    )
+    if not asks_time and not asks_date:
+        return None
+    now = datetime.now(IST)
+    t_str = now.strftime("%I:%M %p").lstrip("0")
+    d_str = now.strftime("%A, %B %d, %Y").replace(" 0", " ")
+    if asks_time and asks_date:
+        return f"Today is {d_str}, and the time is {t_str}."
+    return f"Today is {d_str}." if asks_date else f"It is {t_str}."
+
+
+def fetch_weather_sync(text: str, default_city: str = "Delhi") -> str | None:
+    low = re.sub(r"[^a-z0-9 ]", " ", text.lower()).strip()
+    if not re.search(r"\b(weather|mausam|temperature|temp|forecast|rain|barish|baarish)\b", low):
+        return None
+    city = default_city
+    m = re.search(r"\b(?:in|for|at|of)\s+([a-zA-Z ]{2,30})$", low)
+    if m:
+        cand = re.sub(r"\b(today|now|right now|currently|aaj)\b", "", m.group(1)).strip()
+        if cand:
+            city = cand
+    url = f"https://wttr.in/{urllib.parse.quote(city)}?format=j1" if city else "https://wttr.in/?format=j1"
+    try:
+        r = requests.get(url, headers={"User-Agent": "curl/8.0"}, timeout=6)
+        r.raise_for_status()
+        data = r.json()
+        cur = data["current_condition"][0]
+        temp_c, feels_c = cur.get("temp_C", ""), cur.get("FeelsLikeC", "")
+        desc = (cur.get("weatherDesc") or [{}])[0].get("value", "").strip()
+        area = ((data.get("nearest_area") or [{}])[0].get("areaName") or [{}])[0].get("value", "")
+        place = city.title() if city else (area or "your area")
+        if temp_c and desc:
+            if feels_c and feels_c != temp_c:
+                return f"In {place}, it is {temp_c} degrees Celsius and {desc}, feeling like {feels_c}."
+            return f"In {place}, it is currently {temp_c} degrees Celsius with {desc}."
+    except Exception as exc:
+        log.error("weather failed: %s", exc)
+    return "Sorry, I could not fetch the live weather right now."
+
+
+def _extract_song_query(text: str) -> str | None:
+    clean = re.sub(r"\s+", " ", text).strip()
+    if re.search(r"\b(?:how|what|why|when|where)\b.*\bto\s+play\b", clean, flags=re.I):
+        return None
+    m = re.search(r"\b(?:please\s+)?play(?:\s+me)?\s+(.+?)(?:\s+(?:on|in)\s+youtube)?$", clean, flags=re.I)
+    if not m:
+        return None
+    song = m.group(1).strip(" .,!?")
+    low = re.sub(r"[^a-z0-9 ]", "", song.lower()).strip()
+    if low in {"music", "a song", "song", "songs", "some music", "some songs", "a music", "youtube", ""}:
+        return ""
+    return song
+
+
+def resolve_youtube_audio_url_sync(song_query: str) -> str | None:
+    q = urllib.parse.quote_plus(song_query)
+    target = f"ytsearch1:{song_query}"
+    try:
+        r = requests.get(f"https://www.youtube.com/results?search_query={q}", headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', r.text)
+        if m:
+            target = f"https://www.youtube.com/watch?v={m.group(1)}"
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", target],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        for line in res.stdout.splitlines():
+            if line.strip().startswith("http"):
+                return line.strip()
+    except Exception as exc:
+        log.error("yt-dlp failed: %s", exc)
+    return None
+
+
+def _build_gemini_payload(user_text: str, history: list[dict], tenant: dict) -> dict:
+    now_str = datetime.now(IST).strftime("%A, %B %d, %Y %I:%M %p")
+    extra = f" Owner: {tenant['owner_name']}. Home city: {tenant['home_city']}."
+    if tenant.get("persona_prompt"):
+        extra += f" Persona: {tenant['persona_prompt']}."
+    sys_text = (
+        f"You are Harikson, a warm natural voice assistant like Alexa. Current local time: {now_str}.{extra} "
+        "Always reply in simple, natural English in 1 to 2 short spoken sentences with no markdown or symbols. "
+        "Use conversation history to understand follow-up questions and pronouns."
+    )
+    contents = []
+    for row in history[-10:]:
+        contents.append({"role": "user", "parts": [{"text": row["user_text"]}]})
+        contents.append({"role": "model", "parts": [{"text": row["reply_text"]}]})
+    contents.append({"role": "user", "parts": [{"text": user_text}]})
+    return {
+        "systemInstruction": {"parts": [{"text": sys_text}]},
+        "contents": contents,
+        "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "maxOutputTokens": 90},
+    }
+
+
+def _extract_sse_delta(chunk: dict) -> str:
+    parts = []
+    for cand in chunk.get("candidates") or []:
+        for part in (cand.get("content") or {}).get("parts") or []:
+            txt = part.get("text")
+            if isinstance(txt, str):
+                parts.append(txt)
+    return "".join(parts)
+
+
+def stream_gemini_sentences_sync(user_text: str, history: list[dict], tenant: dict, sent_q: asyncio.Queue, loop: asyncio.AbstractEventLoop) -> None:
+    stream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse"
+    payload = _build_gemini_payload(user_text, history, tenant)
+    buf = ""
+    try:
+        with HTTP.post(stream_url, json=payload, stream=True, timeout=(4, GEMINI_TIMEOUT)) as r:
+            r.raise_for_status()
+            for raw_line in r.iter_lines(decode_unicode=True):
+                if not raw_line or not raw_line.startswith("data:"):
+                    continue
+                body = raw_line[5:].strip()
+                if not body or body == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                delta = _extract_sse_delta(chunk)
+                if not delta:
+                    continue
+                buf += delta
+                while True:
+                    m = re.match(r"^(.*?[.!?](?:\s+|$))(.*)$", buf, flags=re.S)
+                    if not m:
+                        break
+                    s = m.group(1).strip()
+                    buf = m.group(2)
+                    if s:
+                        loop.call_soon_threadsafe(sent_q.put_nowait, s)
+        if buf.strip():
+            loop.call_soon_threadsafe(sent_q.put_nowait, buf.strip())
+    except Exception as exc:
+        log.error("Gemini stream failed: %s", exc)
+        loop.call_soon_threadsafe(sent_q.put_nowait, "Sorry, I could not reach Gemini right now.")
+    finally:
+        loop.call_soon_threadsafe(sent_q.put_nowait, None)
+
+
+# ===================== Device Audio Streaming Helpers =====================
+async def send_pcm_turn(ws: WebSocket, turn: int, pcm: bytes, state: dict, follow_up: bool = True) -> None:
+    if not pcm:
+        await ws.send_text(json.dumps({"type": "turn_end", "turn": turn, "follow_up": follow_up}))
+        return
+    await ws.send_text(json.dumps({"type": "speak_start", "turn": turn}))
+    t_next = time.monotonic()
+    chunk_idx = 0
+    for i in range(0, len(pcm), FRAME_BYTES):
+        if state["turn"] != turn:
+            return
+        await ws.send_bytes(pcm[i:i + FRAME_BYTES])
+        chunk_idx += 1
+        if chunk_idx > JITTER_FRAMES:
+            t_next += 0.020
+            wait = t_next - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+        else:
+            t_next = time.monotonic()
+    await ws.send_text(json.dumps({"type": "speak_end", "turn": turn, "follow_up": follow_up}))
+
+
+async def stream_tts_pipe(ws: WebSocket, turn: int, text: str, voice: str, state: dict, pace: dict) -> bool:
+    clean = _clean_tts_text(text)
+    if not clean or state["turn"] != turn:
+        return True
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-loglevel", "error", "-f", "mp3", "-i", "pipe:0",
+        "-f", "s16le", "-ar", str(RATE), "-ac", "1", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def feed_mp3():
+        try:
+            comm = edge_tts.Communicate(clean, voice, rate=EDGE_RATE)
+            async for ch in comm.stream():
+                if state["turn"] != turn:
+                    break
+                if ch["type"] == "audio":
+                    proc.stdin.write(ch["data"])
+                    await proc.stdin.drain()
+        except Exception:
+            pass
+        finally:
+            if proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.close()
+
+    feed_task = asyncio.create_task(feed_mp3())
+    try:
+        while state["turn"] == turn:
+            chunk = await proc.stdout.read(FRAME_BYTES)
+            if not chunk:
+                break
+            while len(chunk) < FRAME_BYTES:
+                more = await proc.stdout.read(FRAME_BYTES - len(chunk))
+                if not more:
+                    break
+                chunk += more
+            if state["turn"] != turn:
+                return False
+            if not pace["started"]:
+                await ws.send_text(json.dumps({"type": "speak_start", "turn": turn}))
+                pace["started"] = True
+                pace["t_next"] = time.monotonic()
+            await ws.send_bytes(chunk)
+            pace["chunk_idx"] += 1
+            if pace["chunk_idx"] > JITTER_FRAMES:
+                pace["t_next"] += 0.020
+                wait = pace["t_next"] - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            else:
+                pace["t_next"] = time.monotonic()
+    finally:
+        if not feed_task.done():
+            feed_task.cancel()
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+    return state["turn"] == turn
+
+
+async def push_tts_to_device(device_id: str, text: str, gesture: str | None = None, follow_up: bool = False) -> bool:
+    entry = ACTIVE_DEVICES.get(device_id)
+    if not entry:
+        return False
+    ws: WebSocket = entry["ws"]
+    state: dict = entry["state"]
+    ten = db.get_tenant_by_id(state["tenant_id"]) or {"tts_voice": "en-IN-NeerjaNeural"}
+    turn = (state.get("turn") or 0) + 1000
+    state["turn"] = turn
+    if gesture:
+        await ws.send_text(json.dumps({"type": "gesture", "name": gesture, "arm": "right"}))
+    pcm = await tts_pcm_async(text, ten["tts_voice"])
+    await send_pcm_turn(ws, turn, pcm, state, follow_up=follow_up)
+    return True
+
+
+# ===================== Automation / Scheduler Loop =====================
+async def run_routine_actions(routine: dict) -> None:
+    tid = routine["tenant_id"]
+    did = routine["device_id"]
+    ten = db.get_tenant_by_id(tid) or {"owner_name": "Ajay", "home_city": "Delhi", "tts_voice": "en-IN-NeerjaNeural"}
+    speech_parts = []
+    gesture = None
+    for act in routine.get("actions", []):
+        atype = act.get("type")
+        if atype == "wave":
+            gesture = "wave"
+        elif atype == "speak":
+            speech_parts.append(act.get("text", f"Good morning {ten['owner_name']}."))
+        elif atype == "weather":
+            w = await asyncio.to_thread(fetch_weather_sync, "weather", ten["home_city"])
+            if w:
+                speech_parts.append(w)
+        elif atype == "smart_home":
+            sid = act.get("smart_id")
+            if sid:
+                db.toggle_smart_device(tid, sid, bool(act.get("on", True)))
+    if speech_parts or gesture:
+        await push_tts_to_device(did, " ".join(speech_parts) or f"Running routine {routine['name']}.", gesture=gesture, follow_up=False)
+
+
+async def automation_loop() -> None:
+    while True:
+        try:
+            now_ts = int(time.time())
+            now_dt = datetime.now(IST)
+            hhmm = now_dt.strftime("%H:%M")
+            today = now_dt.strftime("%Y-%m-%d")
+
+            with db.get_conn() as conn:
+                due_alarms = conn.execute(
+                    "SELECT * FROM alarms WHERE enabled = 1 AND fired = 0 AND trigger_at <= ?",
+                    (now_ts,),
+                ).fetchall()
+                for alm in due_alarms:
+                    alm = dict(alm)
+                    if alm["repeat_daily"]:
+                        conn.execute("UPDATE alarms SET trigger_at = trigger_at + 86400 WHERE id = ?", (alm["id"],))
+                    else:
+                        conn.execute("UPDATE alarms SET fired = 1, enabled = 0 WHERE id = ?", (alm["id"],))
+                    asyncio.create_task(push_tts_to_device(
+                        alm["device_id"],
+                        f"Attention! Your {alm['kind']} for {alm['label']} is ringing now.",
+                        gesture="wave",
+                    ))
+
+                due_routines = conn.execute(
+                    "SELECT * FROM routines WHERE enabled = 1 AND trigger_time = ? AND last_run_date != ?",
+                    (hhmm, today),
+                ).fetchall()
+                for rtn in due_routines:
+                    rdict = dict(rtn)
+                    rdict["actions"] = json.loads(rdict.pop("actions_json", "[]"))
+                    conn.execute("UPDATE routines SET last_run_date = ? WHERE id = ?", (today, rdict["id"]))
+                    asyncio.create_task(run_routine_actions(rdict))
+        except Exception as exc:
+            log.exception("scheduler failed: %s", exc)
+        await asyncio.sleep(5.0)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init_db()
+    sched = asyncio.create_task(automation_loop())
+    log.info("server ready")
+    try:
+        yield
+    finally:
+        sched.cancel()
+
+
+app = FastAPI(title="Eleven Cloud Platform", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
+)
+
+
+# ===================== REST Models & Routes =====================
+class AuthBody(BaseModel):
+    email: str
+    password: str
+    owner_name: str = "Ajay"
+    home_city: str = "Delhi"
+
+
+class PairBody(BaseModel):
+    device_id: str
+    pair_code: str  # 6 digits the robot speaks when it is not paired
+    name: str = "Eleven Robot"
+
+
+class RegisterBody(BaseModel):
+    device_id: str
+    factory_secret: str
+    reset: bool = False  # True after a BOOT-button factory reset: unpair the robot
+
+
+class ControlBody(BaseModel):
+    volume: int | None = None
+    muted: bool | None = None
+    gesture: str | None = None
+    speak: str | None = None
+
+
+class SettingsBody(BaseModel):
+    owner_name: str
+    home_city: str
+    tts_voice: str = "en-IN-NeerjaNeural"
+    persona_prompt: str = ""
+
+
+class AlarmBody(BaseModel):
+    device_id: str
+    kind: str = "timer"  # timer | alarm | reminder
+    label: str
+    seconds_from_now: int | None = None
+    trigger_at: int | None = None
+    repeat_daily: bool = False
+
+
+class RoutineBody(BaseModel):
+    device_id: str
+    name: str
+    trigger_time: str  # HH:MM
+    actions: list[dict]
+
+
+class ListBody(BaseModel):
+    text: str
+    list_name: str = "shopping"
+
+
+class MeshNodeBody(BaseModel):
+    gateway_device_id: str
+    node_id: str
+    name: str
+    protocol: str = "esp_now"
+    hops: int = 1
+    rssi: int = -62
+    battery: int = 95
+
+
+@app.post("/api/auth/register")
+def api_register(body: AuthBody):
+    try:
+        ten = db.create_tenant(body.email, body.password, body.owner_name, body.home_city)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    return {"token": make_jwt(ten["tenant_id"], ten["email"]), "tenant": ten}
+
+
+@app.post("/api/auth/login")
+def api_login(body: AuthBody):
+    ten = db.authenticate_tenant(body.email, body.password)
+    if not ten:
+        log.warning("login failed for an account")
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {"token": make_jwt(ten["tenant_id"], ten["email"]), "tenant": ten}
+
+
+@app.get("/api/tenant/me")
+def api_me(ten: dict = Depends(get_current_tenant)):
+    return {"tenant": ten}
+
+
+@app.put("/api/tenant/settings")
+def api_settings(body: SettingsBody, ten: dict = Depends(get_current_tenant)):
+    updated = db.update_tenant_settings(ten["tenant_id"], body.owner_name, body.home_city, body.tts_voice, body.persona_prompt)
+    return {"tenant": updated}
+
+
+def public(dev: dict) -> dict:
+    """Device row without its login secret (never sent to the portal)."""
+    return {k: v for k, v in dev.items() if k != "device_token"}
+
+
+@app.post("/v1/register")
+async def robot_register(body: RegisterBody):
+    """Robot trades its factory secret for its own login token (also after a factory reset)."""
+    did = body.device_id.strip()
+    tok = db.register_device(did, body.factory_secret, reset=body.reset)
+    if not tok:
+        log.warning("register refused: %s", did)
+        raise HTTPException(status_code=401, detail="Unknown robot or wrong factory secret")
+    log.info("registered %s%s", did, " (factory reset)" if body.reset else "")
+    # Old token is dead: drop any connection still using it
+    for live in (ACTIVE_DEVICES.pop(did, None), PENDING_DEVICES.pop(did, None)):
+        if live:
+            try:
+                await live["ws"].close(code=4001)
+            except Exception:
+                pass
+    return {"device_token": tok}
+
+
+@app.post("/api/devices/pair")
+async def api_pair_device(body: PairBody, ten: dict = Depends(get_current_tenant)):
+    did = body.device_id.strip()
+    dev = db.pair_device(ten["tenant_id"], did, body.name.strip() or "Eleven Robot", body.pair_code)
+    if not dev:
+        log.warning("pairing refused: %s by account %s", did, ten["tenant_id"])
+        raise HTTPException(status_code=400, detail="Wrong or expired pairing code - ask the robot for a new one")
+    log.info("paired %s to account %s", did, ten["tenant_id"])
+    # Make the robot log in again so it picks up its new owner
+    for live in (ACTIVE_DEVICES.pop(did, None), PENDING_DEVICES.pop(did, None)):
+        if live:
+            try:
+                await live["ws"].close(code=4000)
+            except Exception:
+                pass
+    return {"device": public(dev)}
+
+
+def require_device(ten: dict, device_id: str) -> None:
+    if not db.device_owned(ten["tenant_id"], device_id):
+        raise HTTPException(status_code=404, detail="Device not found for this tenant")
+
+
+@app.get("/api/devices")
+def api_list_devices(ten: dict = Depends(get_current_tenant)):
+    return {"devices": [public(d) for d in db.list_devices(ten["tenant_id"])]}
+
+
+class LostBody(BaseModel):
+    lost: bool
+
+
+@app.post("/api/devices/{device_id}/lost")
+async def api_device_lost(device_id: str, body: LostBody, ten: dict = Depends(get_current_tenant)):
+    """Lost-device block: the robot is locked out until the owner marks it found."""
+    require_device(ten, device_id)
+    if not db.set_lost(ten["tenant_id"], device_id, body.lost):
+        raise HTTPException(status_code=400, detail="Only factory-registered robots can be blocked")
+    log.warning("robot %s marked %s by account %s", device_id, "LOST" if body.lost else "found", ten["tenant_id"])
+    if body.lost:
+        for live in (ACTIVE_DEVICES.pop(device_id, None), PENDING_DEVICES.pop(device_id, None)):
+            if live:
+                try:
+                    await live["ws"].close(code=4003)
+                except Exception:
+                    pass
+    return {"device_id": device_id, "lost": body.lost}
+
+
+@app.post("/api/devices/{device_id}/control")
+async def api_control_device(device_id: str, body: ControlBody, ten: dict = Depends(get_current_tenant)):
+    dev = db.set_device_audio_state(ten["tenant_id"], device_id, volume=body.volume, muted=body.muted)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Device not found for this tenant")
+    entry = ACTIVE_DEVICES.get(device_id)
+    if entry:
+        ws: WebSocket = entry["ws"]
+        if body.volume is not None:
+            entry["state"]["volume"] = dev["volume"]
+            await ws.send_text(json.dumps({"type": "config", "volume": dev["volume"]}))
+        if body.gesture:
+            await ws.send_text(json.dumps({"type": "gesture", "name": body.gesture, "arm": "right"}))
+        if body.speak:
+            await push_tts_to_device(device_id, body.speak, gesture=body.gesture)
+    return {"device": public(dev), "delivered": bool(entry)}
+
+
+@app.get("/api/activity")
+def api_activity(ten: dict = Depends(get_current_tenant)):
+    return {"conversations": db.get_recent_conversations(ten["tenant_id"], limit=40)}
+
+
+@app.delete("/api/activity")
+def api_clear_activity(ten: dict = Depends(get_current_tenant)):
+    db.clear_conversations(ten["tenant_id"])
+    return {"ok": True}
+
+
+@app.get("/api/alarms")
+def api_list_alarms(ten: dict = Depends(get_current_tenant)):
+    return {"alarms": db.list_alarms(ten["tenant_id"])}
+
+
+@app.post("/api/alarms")
+def api_create_alarm(body: AlarmBody, ten: dict = Depends(get_current_tenant)):
+    require_device(ten, body.device_id)
+    trig = body.trigger_at or (int(time.time()) + (body.seconds_from_now or 60))
+    return {"alarm": db.create_alarm(ten["tenant_id"], body.device_id, body.kind, body.label, trig, body.repeat_daily)}
+
+
+@app.delete("/api/alarms/{alarm_id}")
+def api_delete_alarm(alarm_id: str, ten: dict = Depends(get_current_tenant)):
+    db.delete_alarm(ten["tenant_id"], alarm_id)
+    return {"ok": True}
+
+
+@app.get("/api/routines")
+def api_list_routines(ten: dict = Depends(get_current_tenant)):
+    return {"routines": db.list_routines(ten["tenant_id"])}
+
+
+@app.post("/api/routines")
+def api_create_routine(body: RoutineBody, ten: dict = Depends(get_current_tenant)):
+    require_device(ten, body.device_id)
+    return {"routine": db.create_routine(ten["tenant_id"], body.device_id, body.name, body.trigger_time, body.actions)}
+
+
+@app.post("/api/routines/{routine_id}/run")
+async def api_run_routine(routine_id: str, ten: dict = Depends(get_current_tenant)):
+    routines = [r for r in db.list_routines(ten["tenant_id"]) if r["id"] == routine_id]
+    if not routines:
+        raise HTTPException(status_code=404, detail="Routine not found")
+    await run_routine_actions(routines[0])
+    return {"ok": True}
+
+
+@app.delete("/api/routines/{routine_id}")
+def api_delete_routine(routine_id: str, ten: dict = Depends(get_current_tenant)):
+    db.delete_routine(ten["tenant_id"], routine_id)
+    return {"ok": True}
+
+
+@app.get("/api/lists")
+def api_get_lists(ten: dict = Depends(get_current_tenant)):
+    return {"items": db.get_list_items(ten["tenant_id"])}
+
+
+@app.post("/api/lists")
+def api_add_list(body: ListBody, ten: dict = Depends(get_current_tenant)):
+    return {"item": db.add_list_item(ten["tenant_id"], body.text, body.list_name)}
+
+
+@app.patch("/api/lists/{item_id}")
+def api_toggle_list(item_id: int, done: bool = True, ten: dict = Depends(get_current_tenant)):
+    db.toggle_list_item(ten["tenant_id"], item_id, done)
+    return {"ok": True}
+
+
+@app.delete("/api/lists/{item_id}")
+def api_del_list(item_id: int, ten: dict = Depends(get_current_tenant)):
+    db.delete_list_item(ten["tenant_id"], item_id)
+    return {"ok": True}
+
+
+@app.get("/api/mesh")
+def api_mesh(ten: dict = Depends(get_current_tenant)):
+    return {"nodes": db.list_mesh_nodes(ten["tenant_id"]), "smart_devices": db.list_smart_devices(ten["tenant_id"])}
+
+
+@app.post("/api/mesh/nodes")
+def api_add_mesh_node(body: MeshNodeBody, ten: dict = Depends(get_current_tenant)):
+    require_device(ten, body.gateway_device_id)
+    node = db.upsert_mesh_node(ten["tenant_id"], body.gateway_device_id, body.node_id, body.name, body.protocol, body.hops, body.rssi, body.battery)
+    if not node:
+        raise HTTPException(status_code=409, detail="Node belongs to another account")
+    return {"node": node}
+
+
+@app.post("/api/smart-home/{smart_id}/toggle")
+async def api_toggle_smart(smart_id: str, on: bool, ten: dict = Depends(get_current_tenant)):
+    sd = db.toggle_smart_device(ten["tenant_id"], smart_id, on)
+    if not sd:
+        raise HTTPException(status_code=404, detail="Smart device not found")
+    # Forward command over WebSocket to any online gateway ESP32 for ESP-NOW / BLE relay
+    for did, entry in ACTIVE_DEVICES.items():
+        if entry["state"].get("tenant_id") == ten["tenant_id"]:
+            await entry["ws"].send_text(json.dumps({
+                "type": "mesh_relay", "target": sd["name"], "protocol": sd["protocol"], "on": on,
+            }))
+    return {"smart_device": sd}
+
+
+# ===================== ESP32 WebSocket (/v1/device) =====================
+async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str, state: dict) -> None:
+    tid = state["tenant_id"]
+    did = state["device_id"]
+    ten = db.get_tenant_by_id(tid) or {"owner_name": "Prabhu", "home_city": "Delhi", "tts_voice": "en-IN-NeerjaNeural", "persona_prompt": ""}
+    voice = ten["tts_voice"]
+
+    if reason == "wake_only":
+        await ws.send_text(json.dumps({"type": "turn_end", "turn": turn, "follow_up": False}))
+        return
+    if reason == "no_speech":
+        state["awaiting_song"] = False
+        await ws.send_text(json.dumps({"type": "turn_end", "turn": turn}))
+        return
+
+    text = await asyncio.to_thread(stt_sync, pcm)
+    log.info("%s turn %s: heard %d chars", did, turn, len(text or ""))
+    log.debug("%s turn %s: STT %r", did, turn, text)
+    if state["turn"] != turn:
+        return
+    if not text:
+        keep_fu = (state.get("mode") == "follow_up" and len(pcm) < RATE * 2 * 3)
+        await ws.send_text(json.dumps({"type": "turn_end", "turn": turn, "follow_up": keep_fu}))
+        return
+
+    norm = re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+    if norm in GREETING_WORDS and not state["awaiting_song"]:
+        await ws.send_text(json.dumps({"type": "gesture", "name": "wave", "arm": "right"}))
+        await send_pcm_turn(ws, turn, await tts_pcm_async(GREETING_TEXT, voice), state, follow_up=True)
+        return
+
+    question = re.sub(
+        r"^(?:(?:hello|hi|hey)\s+)?(?:harikson|hariksan|harrison|eleven|11|prabhu)\b[\s,]*|^(?:hello|hi|hey)\b[\s,]*",
+        "", text, flags=re.I,
+    ).strip() or text
+    q_norm = re.sub(r"[^a-z0-9 ]", "", question.lower()).strip()
+
+    # 1) Voice Timer ("set a 5 minute timer")
+    m_timer = re.search(r"(?:set|start)\s+(?:a\s+)?(\d+)\s*(second|sec|seconds|minute|min|minutes|hour|hr|hours)\s+timer", q_norm)
+    if m_timer:
+        val = int(m_timer.group(1))
+        unit = m_timer.group(2)
+        secs = val * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
+        db.create_alarm(tid, did, "timer", f"{val} {unit}", int(time.time()) + secs)
+        reply = f"Timer set for {val} {unit}."
+        db.add_conversation(tid, did, question, reply, "timer")
+        await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
+        return
+
+    # 2) Shopping / To-do List ("add milk to my list")
+    m_list = re.match(r"^(?:add|put)\s+(.+?)\s+(?:to|on|in)\s+(?:my\s+)?(?:shopping\s+|todo\s+|to do\s+)?list$", q_norm)
+    if m_list:
+        item = m_list.group(1).strip()
+        db.add_list_item(tid, item, "shopping")
+        reply = f"Added {item} to your list."
+        db.add_conversation(tid, did, question, reply, "list")
+        await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
+        return
+
+    # 3) Smart Home / Mesh control ("turn on bedroom light")
+    m_sm = re.match(r"^(?:turn|switch)\s+(on|off)\s+(?:the\s+)?(.+)$", q_norm)
+    if m_sm:
+        turn_on = (m_sm.group(1) == "on")
+        target = m_sm.group(2).strip()
+        for sd in db.list_smart_devices(tid):
+            if target in sd["name"].lower() or sd["name"].lower() in target:
+                db.toggle_smart_device(tid, sd["id"], turn_on)
+                await ws.send_text(json.dumps({"type": "mesh_relay", "target": sd["name"], "protocol": sd["protocol"], "on": turn_on}))
+                reply = f"Turned {'on' if turn_on else 'off'} {sd['name']}."
+                db.add_conversation(tid, did, question, reply, "smart_home")
+                await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
+                return
+
+    # 4) Volume, Goodbye, Hand Gesture, Time, Weather, Music
+    vol_cmd = _parse_volume_command(question, state["volume"])
+    if vol_cmd and not state["awaiting_song"]:
+        new_vol, vol_reply = vol_cmd
+        state["volume"] = new_vol
+        db.set_device_audio_state(tid, did, volume=new_vol)
+        await ws.send_text(json.dumps({"type": "config", "volume": new_vol}))
+        db.add_conversation(tid, did, question, vol_reply, "volume")
+        await send_pcm_turn(ws, turn, await tts_pcm_async(vol_reply, voice), state, follow_up=True)
+        return
+
+    if q_norm in GOODBYE_PHRASES:
+        state["awaiting_song"] = False
+        await ws.send_text(json.dumps({"type": "gesture", "name": "wave", "arm": "right"}))
+        await send_pcm_turn(ws, turn, await tts_pcm_async("Goodbye! Say Harikson whenever you need me.", voice), state, follow_up=False)
+        return
+
+    if re.search(r"\b(wave|haath|hath|hands?)\b", q_norm) and re.search(r"\b(wave|hilao|move|raise|up|hello|hi)\b", q_norm):
+        g_name = "raise" if re.search(r"\b(raise|up|upar)\b", q_norm) else "wave"
+        await ws.send_text(json.dumps({"type": "gesture", "name": g_name, "arm": "right"}))
+        await send_pcm_turn(ws, turn, await tts_pcm_async("Sure!", voice), state, follow_up=True)
+        return
+
+    time_reply = _check_time_date_command(question)
+    if time_reply and not state["awaiting_song"]:
+        db.add_conversation(tid, did, question, time_reply, "time")
+        await send_pcm_turn(ws, turn, await tts_pcm_async(time_reply, voice), state, follow_up=True)
+        return
+
+    wx = await asyncio.to_thread(fetch_weather_sync, question, ten["home_city"]) if not state["awaiting_song"] else None
+    if wx:
+        db.add_conversation(tid, did, question, wx, "weather")
+        await send_pcm_turn(ws, turn, await tts_pcm_async(wx, voice), state, follow_up=True)
+        return
+
+    song = None
+    if state["awaiting_song"]:
+        state["awaiting_song"] = False
+        song = re.sub(r"^(?:please\s+)?play\s+", "", question, flags=re.I).strip() or question
+    elif q_norm in GENERIC_PLAY_PHRASES or _extract_song_query(question) == "":
+        state["awaiting_song"] = True
+        await send_pcm_turn(ws, turn, await tts_pcm_async(ASK_SONG_TEXT, voice), state, follow_up=True)
+        return
+    else:
+        song = _extract_song_query(question)
+
+    if song:
+        db.add_conversation(tid, did, question, f"Playing {song} on YouTube.", "music")
+        url = await asyncio.to_thread(resolve_youtube_audio_url_sync, song)
+        if not url:
+            await send_pcm_turn(ws, turn, await tts_pcm_async("Sorry, I could not play that song.", voice), state, follow_up=True)
+            return
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-loglevel", "error", "-user_agent", "Mozilla/5.0",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+            "-i", url, "-f", "s16le", "-ar", str(RATE), "-ac", "1", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await ws.send_text(json.dumps({"type": "speak_start", "turn": turn}))
+            t_next, idx = time.monotonic(), 0
+            while state["turn"] == turn:
+                chunk = await proc.stdout.read(FRAME_BYTES)
+                if not chunk:
+                    break
+                await ws.send_bytes(chunk)
+                idx += 1
+                if idx > JITTER_FRAMES:
+                    t_next += 0.020
+                    w = t_next - time.monotonic()
+                    if w > 0:
+                        await asyncio.sleep(w)
+                else:
+                    t_next = time.monotonic()
+            if state["turn"] == turn:
+                await ws.send_text(json.dumps({"type": "speak_end", "turn": turn, "follow_up": False}))
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return
+
+    # 5) Streaming Gemini AI with persistent per-tenant context
+    history = db.get_recent_conversations(tid, limit=10)
+    sent_q: asyncio.Queue[str | None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    gem_task = asyncio.create_task(asyncio.to_thread(stream_gemini_sentences_sync, question, history, ten, sent_q, loop))
+    pace = {"started": False, "t_next": time.monotonic(), "chunk_idx": 0}
+    parts = []
+    while True:
+        s = await sent_q.get()
+        if s is None or state["turn"] != turn:
+            break
+        parts.append(s)
+        if not await stream_tts_pipe(ws, turn, s, voice, state, pace):
+            break
+    if not gem_task.done():
+        await gem_task
+    if state["turn"] != turn:
+        return
+    full = " ".join(parts).strip()
+    if full:
+        db.add_conversation(tid, did, question, full, "chat")
+    if pace["started"]:
+        await ws.send_text(json.dumps({"type": "speak_end", "turn": turn, "follow_up": True}))
+    else:
+        await ws.send_text(json.dumps({"type": "turn_end", "turn": turn, "follow_up": True}))
+
+
+@app.websocket("/v1/device")
+async def device_ws(ws: WebSocket):
+    await ws.accept()
+    state = {"device_id": "", "tenant_id": "", "turn": None, "mode": "wake_word", "awaiting_song": False, "volume": 70}
+    audio = bytearray()
+    reply_task = None
+    pending_id = None
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if msg.get("bytes") is not None:
+                # Audio only after login, only during a turn, and capped per turn
+                if state["tenant_id"] and state["turn"] is not None and len(audio) + len(msg["bytes"]) <= MAX_TURN_AUDIO_BYTES:
+                    audio.extend(msg["bytes"])
+                continue
+            raw_txt = msg.get("text")
+            if not raw_txt or len(raw_txt) > MAX_TEXT_BYTES:
+                continue
+            try:
+                m = json.loads(raw_txt)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(m, dict):
+                continue
+            t = m.get("type")
+            if t != "hello" and not state["tenant_id"]:
+                continue  # nothing but hello before login
+
+            if t == "hello":
+                did = str(m.get("device_id") or "PR-UNKNOWN")
+                tok = str(m.get("token") or "")
+                dev = db.ensure_dev_device(did, tok)
+                if not dev:
+                    log.warning("robot login refused: %s", did)
+                    await ws.close(code=4001)
+                    return
+                if dev["tenant_id"] is None:
+                    # Registered but no owner yet: give a one-time code and have the robot say it
+                    code = db.new_pair_code(did)
+                    pending_id = did
+                    PENDING_DEVICES[did] = {"ws": ws}
+                    await ws.send_text(json.dumps({"type": "pair_required", "pair_code": code, "expires_in": db.PAIR_CODE_TTL}))
+                    state["turn"] = 1000
+                    speech = f"To pair me, enter code {' '.join(code)} in the Harikson app."
+                    reply_task = asyncio.create_task(send_pcm_turn(ws, 1000, await tts_pcm_async(speech), state, follow_up=False))
+                    continue
+                state["device_id"] = did
+                state["tenant_id"] = dev["tenant_id"]
+                state["volume"] = dev["volume"]
+                ACTIVE_DEVICES[did] = {"ws": ws, "state": state}
+                log.info("robot online: %s (account %s)", did, dev["tenant_id"])
+                db.update_device_telemetry(did, online=True, fw=str(m.get("fw") or "0.1.0"))
+                ten = db.get_tenant_by_id(dev["tenant_id"]) or {"owner_name": "Prabhu"}
+                await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"]}))
+
+            elif t == "status" and state["device_id"]:
+                db.update_device_telemetry(state["device_id"], True, rssi=int(m.get("rssi", 0)), heap=int(m.get("heap", 0)), uptime=int(m.get("uptime", 0)))
+
+            elif t == "mesh_beacon" and state["tenant_id"]:
+                # Gateway ESP32 forwarding neighbor BLE/ESP-NOW node telemetry
+                db.upsert_mesh_node(
+                    state["tenant_id"], state["device_id"],
+                    str(m.get("node_id")), str(m.get("name", "Neighbor Node")),
+                    str(m.get("protocol", "esp_now")), int(m.get("hops", 1)),
+                    int(m.get("rssi", -65)), int(m.get("battery", 100)),
+                )
+
+            elif t == "wake":
+                if reply_task and not reply_task.done():
+                    reply_task.cancel()
+                state["turn"] = m.get("turn")
+                state["mode"] = m.get("mode", "wake_word")
+                audio = bytearray()
+
+            elif t == "interrupt":
+                state["turn"] = None
+                if reply_task and not reply_task.done():
+                    reply_task.cancel()
+
+            elif t == "speech_end" and state["tenant_id"]:
+                turn = m.get("turn")
+                reason = m.get("reason", "silence")
+                if reply_task and not reply_task.done():
+                    reply_task.cancel()
+                reply_task = asyncio.create_task(process_device_turn(ws, turn, bytes(audio), reason, state))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if reply_task and not reply_task.done():
+            reply_task.cancel()
+        if pending_id and PENDING_DEVICES.get(pending_id, {}).get("ws") is ws:
+            PENDING_DEVICES.pop(pending_id, None)
+        if state["device_id"]:
+            ACTIVE_DEVICES.pop(state["device_id"], None)
+            db.update_device_telemetry(state["device_id"], online=False)
+
+
+# Serve built React frontend if present
+FRONTEND_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist")
+if os.path.isdir(FRONTEND_DIST):
+    app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIST, "assets")), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        root = os.path.realpath(FRONTEND_DIST)
+        candidate = os.path.realpath(os.path.join(root, full_path))
+        # Only files inside dist/ (blocks /..%2f..%2fbackend/eleven.db)
+        if full_path and candidate.startswith(root + os.sep) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+        return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))

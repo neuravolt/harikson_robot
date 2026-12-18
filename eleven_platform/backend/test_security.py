@@ -1,0 +1,143 @@
+"""Security checks for robot login, registration and pairing. Run: python3 test_security.py
+Uses a throwaway database; never touches eleven.db."""
+
+import json
+import logging
+import os
+import tempfile
+
+os.environ["ELEVEN_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
+os.environ.pop("ELEVEN_ALLOW_TEST_TOKEN", None)
+
+from fastapi.testclient import TestClient  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
+
+import db  # noqa: E402
+import server  # noqa: E402
+
+
+async def _no_tts(*_a, **_k):  # no network TTS in tests
+    return b""
+server.tts_pcm_async = _no_tts
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+db.init_db()
+c = TestClient(server.app)
+
+
+def auth(email):
+    r = c.post("/api/auth/register", json={"email": email, "password": "pw-123456"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+def pair(headers, device_id, code):
+    return c.post("/api/devices/pair", json={"device_id": device_id, "pair_code": code}, headers=headers)
+
+
+def hello(ws, device_id, token):
+    ws.send_text(json.dumps({"type": "hello", "device_id": device_id, "token": token}))
+    return json.loads(ws.receive_text())
+
+
+# No accounts yet: test-token must not create a default admin account
+db.ALLOW_TEST_TOKEN = True
+assert db.ensure_dev_device("PR-0", "test-token") is None
+with db.get_conn() as conn:
+    assert conn.execute("SELECT COUNT(*) FROM tenants").fetchone()[0] == 0
+
+A, B = auth("a@x.in"), auth("b@x.in")
+
+# Database file cannot be downloaded through the web-app route
+assert not c.get("/..%2f..%2fbackend%2feleven.db").content.startswith(b"SQLite format 3"), "database leaked"
+
+# test-token: off by default; dev mode binds a new robot to the first account (A)
+db.ALLOW_TEST_TOKEN = False
+assert db.ensure_dev_device("PR-1", "test-token") is None
+db.ALLOW_TEST_TOKEN = True
+assert db.ensure_dev_device("PR-1", "test-token")
+db.ALLOW_TEST_TOKEN = False
+assert db.ensure_dev_device("PR-1", "test-token") is None  # stored test-token refused outside dev mode
+
+# /v1/register: factory secret -> per-robot token; re-register rotates it
+secret = db.add_inventory("PR-2")
+assert c.post("/v1/register", json={"device_id": "PR-2", "factory_secret": "wrong"}).status_code == 401
+assert c.post("/v1/register", json={"device_id": "PR-9", "factory_secret": secret}).status_code == 401
+old = c.post("/v1/register", json={"device_id": "PR-2", "factory_secret": secret}).json()["device_token"]
+tok = c.post("/v1/register", json={"device_id": "PR-2", "factory_secret": secret}).json()["device_token"]
+assert db.ensure_dev_device("PR-2", old) is None
+assert db.ensure_dev_device("PR-2", tok) == {"device_id": "PR-2", "tenant_id": None}  # registered, not paired
+db.ALLOW_TEST_TOKEN = True
+assert db.ensure_dev_device("PR-2", "test-token") is None  # registered robot never takes test-token
+db.ALLOW_TEST_TOKEN = False
+
+# Unpaired robot gets a pairing code over its connection; pairing makes it log in again
+with c.websocket_connect("/v1/device") as ws:
+    ws.send_text("not json")  # bad JSON does not drop the connection
+    msg = hello(ws, "PR-2", tok)
+    assert msg["type"] == "pair_required" and len(msg["pair_code"]) == 6
+    assert pair(B, "PR-2", "000000" if msg["pair_code"] != "000000" else "111111").status_code == 400
+    r = pair(B, "PR-2", msg["pair_code"])
+    assert r.status_code == 200 and "device_token" not in r.json()["device"]
+    try:
+        while True:
+            ws.receive_text()
+    except WebSocketDisconnect as e:
+        assert e.code == 4000
+    assert pair(B, "PR-2", msg["pair_code"]).status_code == 400  # code is one-time
+assert db.ensure_dev_device("PR-2", tok)["tenant_id"]
+
+# Paired robot logs in with its token; tokens never reach the portal
+with c.websocket_connect("/v1/device") as ws:
+    assert hello(ws, "PR-2", tok)["type"] == "welcome"
+assert all("device_token" not in d for d in c.get("/api/devices", headers=B).json()["devices"])
+
+# Wrong codes lock the code after 5 tries
+code = db.new_pair_code("PR-2")
+for _ in range(5):
+    pair(A, "PR-2", "999999" if code != "999999" else "888888")
+assert pair(A, "PR-2", code).status_code == 400
+
+# Ownership checks on alarms, routines, mesh nodes (A owns PR-1, B owns PR-2)
+assert c.post("/api/alarms", json={"device_id": "PR-1", "label": "x"}, headers=B).status_code == 404
+assert c.post("/api/routines", json={"device_id": "PR-1", "name": "r", "trigger_time": "07:00", "actions": []}, headers=B).status_code == 404
+assert c.post("/api/alarms", json={"device_id": "PR-2", "label": "x"}, headers=B).status_code == 200
+node = {"node_id": "n1", "name": "lamp"}
+assert c.post("/api/mesh/nodes", json={**node, "gateway_device_id": "PR-1"}, headers=B).status_code == 404
+assert c.post("/api/mesh/nodes", json={**node, "gateway_device_id": "PR-1"}, headers=A).status_code == 200
+assert c.post("/api/mesh/nodes", json={**node, "gateway_device_id": "PR-2"}, headers=B).status_code == 409
+
+# Transfer: A pairs PR-2 with a fresh code; B's alarms on it are removed, B loses access
+assert pair(A, "PR-2", db.new_pair_code("PR-2")).status_code == 200
+assert c.get("/api/alarms", headers=B).json()["alarms"] == []
+assert c.post("/api/alarms", json={"device_id": "PR-2", "label": "x"}, headers=B).status_code == 404
+
+# Re-register without reset keeps the owner (token refresh only)
+tok = c.post("/v1/register", json={"device_id": "PR-2", "factory_secret": secret}).json()["device_token"]
+assert db.ensure_dev_device("PR-2", tok)["tenant_id"]
+
+# BOOT-button factory reset: robot unpaired, old owner's alarms gone, old token dead
+assert c.post("/api/alarms", json={"device_id": "PR-2", "label": "wake"}, headers=A).status_code == 200
+new = c.post("/v1/register", json={"device_id": "PR-2", "factory_secret": secret, "reset": True}).json()["device_token"]
+assert db.ensure_dev_device("PR-2", tok) is None
+assert db.ensure_dev_device("PR-2", new) == {"device_id": "PR-2", "tenant_id": None}
+assert all(a["device_id"] != "PR-2" for a in c.get("/api/alarms", headers=A).json()["alarms"])
+assert all(d["device_id"] != "PR-2" for d in c.get("/api/devices", headers=A).json()["devices"])
+
+# Lost-device block: owner pairs PR-2 again, marks it lost
+assert pair(A, "PR-2", db.new_pair_code("PR-2")).status_code == 200
+assert c.post("/api/devices/PR-2/lost", json={"lost": True}, headers=B).status_code == 404  # not B's robot
+assert c.post("/api/devices/PR-1/lost", json={"lost": True}, headers=A).status_code == 400  # test-token robot
+assert c.post("/api/devices/PR-2/lost", json={"lost": True}, headers=A).status_code == 200
+assert next(d for d in c.get("/api/devices", headers=A).json()["devices"] if d["device_id"] == "PR-2")["lost"] == 1
+assert db.ensure_dev_device("PR-2", new) is None  # cannot log in
+assert c.post("/v1/register", json={"device_id": "PR-2", "factory_secret": secret, "reset": True}).status_code == 401  # BOOT reset does not escape
+assert any(d["device_id"] == "PR-2" for d in c.get("/api/devices", headers=A).json()["devices"])  # owner kept
+assert c.post("/api/devices/PR-2/lost", json={"lost": False}, headers=A).status_code == 200
+assert db.ensure_dev_device("PR-2", new)["tenant_id"]  # found: same token works again
+
+# Indexes exist
+with db.get_conn() as conn:
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 8
+
+print("all security checks passed")
