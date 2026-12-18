@@ -32,6 +32,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 import requests
 
+import billing
 import llm
 import speech
 
@@ -1170,6 +1171,194 @@ def api_admin_speech_set(body: SpeechBody, ten: dict = Depends(require_admin)):
     TTS_CACHE.clear()
     log.warning("speech set to %s / %s by super admin %s", body.stt, body.tts, ten["email"])
     return speech_status()
+
+
+# ===================== Billing (Cashfree) =====================
+INDIAN_STATES = (
+    "Andaman and Nicobar Islands", "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chandigarh", "Chhattisgarh",
+    "Dadra and Nagar Haveli and Daman and Diu", "Delhi", "Goa", "Gujarat", "Haryana", "Himachal Pradesh", "Jammu and Kashmir",
+    "Jharkhand", "Karnataka", "Kerala", "Ladakh", "Lakshadweep", "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya",
+    "Mizoram", "Nagaland", "Odisha", "Puducherry", "Punjab", "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana", "Tripura",
+    "Uttar Pradesh", "Uttarakhand", "West Bengal",
+)
+
+
+class OrderBody(BaseModel):
+    plan_id: str = Field(max_length=40)
+    phone: str = Field(pattern=r"^(\+91)?[6-9]\d{9}$")
+    state: str = Field(max_length=60)
+
+
+class VerifyBody(BaseModel):
+    order_id: str = Field(max_length=50)
+
+
+def confirm_order(order_id: str) -> str:
+    """Ask Cashfree; activate if PAID. Returns the payment status."""
+    p = db.get_payment(order_id)
+    if not p:
+        return "unknown"
+    if p["status"] != "created":
+        return p["status"]
+    o = billing.get_order(order_id)
+    if o.get("order_status") == "PAID":
+        r = db.mark_paid(order_id, float(o.get("order_amount") or 0))
+        if r == "paid":
+            log.info("payment %s activated for account %s", order_id, p["tenant_id"])
+        return (db.get_payment(order_id) or {}).get("status", "unknown")
+    return "created"
+
+
+@app.get("/api/billing")
+def api_billing(ten: dict = Depends(get_current_tenant)):
+    return {"plans": db.plans(), "subscription": db.subscription(ten["tenant_id"]), "states": INDIAN_STATES,
+            "payments": db.payments_for(ten["tenant_id"]), "enabled": billing.configured(), "mode": billing.mode()}
+
+
+@app.post("/api/billing/order")
+def api_billing_order(body: OrderBody, ten: dict = Depends(get_current_tenant)):
+    if not billing.configured():
+        raise HTTPException(status_code=503, detail="Payments are not switched on yet")
+    plan = next((p for p in db.plans() if p["id"] == body.plan_id), None)
+    if not plan or body.state not in INDIAN_STATES:
+        raise HTTPException(status_code=400, detail="Unknown plan or state")
+    phone = body.phone[-10:]
+    db.set_billing_contact(ten["tenant_id"], phone, body.state)
+    order_id = f"hk_{int(time.time())}_{secrets.token_hex(4)}"
+    db.create_payment(order_id, ten["tenant_id"], plan, body.state)
+    try:
+        o = billing.create_order(order_id, plan["price"], ten["tenant_id"], ten["email"], phone, ten["owner_name"],
+                                 f"{PORTAL_URL}/?order_id={order_id}", f"{PORTAL_URL}/v1/cashfree/webhook", plan["name"])
+    except Exception as exc:
+        log.error("cashfree order failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not start the payment. Please try again.")
+    return {"order_id": order_id, "payment_session_id": o["payment_session_id"], "mode": billing.mode()}
+
+
+@app.post("/api/billing/verify")
+def api_billing_verify(body: VerifyBody, ten: dict = Depends(get_current_tenant)):
+    p = db.get_payment(body.order_id)
+    if not p or p["tenant_id"] != ten["tenant_id"]:
+        raise HTTPException(status_code=404, detail="Order not found")
+    try:
+        status = confirm_order(body.order_id)
+    except Exception as exc:
+        log.error("cashfree verify failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not check the payment yet. It will update by itself.")
+    return {"status": status, "subscription": db.subscription(ten["tenant_id"])}
+
+
+@app.post("/v1/cashfree/webhook")
+async def cashfree_webhook(request: Request):
+    raw = await request.body()
+    if not billing.signature_ok(raw, request.headers.get("x-webhook-timestamp", ""), request.headers.get("x-webhook-signature", "")):
+        log.warning("cashfree webhook with a bad signature")
+        raise HTTPException(status_code=401, detail="bad signature")
+    try:
+        data = json.loads(raw).get("data") or {}
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad body")
+    order_id = str((data.get("order") or {}).get("order_id") or "")
+    if (data.get("payment") or {}).get("payment_status") == "SUCCESS" and order_id:
+        amount = float((data.get("order") or {}).get("order_amount") or (data.get("payment") or {}).get("payment_amount") or 0)
+        r = db.mark_paid(order_id, amount)
+        log.info("cashfree webhook %s: %s", order_id, r)
+    return {"ok": True}
+
+
+def invoice_html(p: dict, ten_email: str) -> str:
+    from html import escape
+    seller_state = os.environ.get("HARIKSON_BILLING_STATE", "Delhi")
+    g = billing.gst_split(p["amount"])
+    same = p["customer_state"] == seller_state
+    tax_rows = (f"<tr><td>CGST 9%</td><td>₹{g['gst'] / 2:.2f}</td></tr><tr><td>SGST 9%</td><td>₹{g['gst'] / 2:.2f}</td></tr>"
+                if same else f"<tr><td>IGST 18%</td><td>₹{g['gst']:.2f}</td></tr>")
+    paid = datetime.fromtimestamp(p["paid_at"], IST).strftime("%d %b %Y")
+    e = lambda v: escape(str(v))  # noqa: E731
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Invoice {e(p['invoice_no'])}</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;color:#111}}td,th{{padding:8px;border-bottom:1px solid #ddd;text-align:left}}
+table{{width:100%;border-collapse:collapse}}.r{{text-align:right}}</style></head><body>
+<h2>Tax Invoice</h2>
+<p><b>{e(os.environ.get("HARIKSON_BILLING_NAME", "NeuraVolt Technology"))}</b><br>{e(os.environ.get("HARIKSON_BILLING_ADDRESS", ""))}<br>
+State: {e(seller_state)}<br>GSTIN: {e(os.environ.get("HARIKSON_GSTIN", "(not set)"))}</p>
+<p>Invoice no: <b>{e(p['invoice_no'])}</b><br>Date: {paid}<br>Order: {e(p['order_id'])}</p>
+<p>Billed to: {e(ten_email)}<br>Place of supply: {e(p['customer_state'])}</p>
+<table><tr><th>Description</th><th>Amount</th></tr>
+<tr><td>{e(p['plan_name'])} (SAC 998439)</td><td>₹{g['taxable']:.2f}</td></tr>{tax_rows}
+<tr><th>Total (GST included)</th><th>₹{g['total']:.2f}</th></tr></table>
+<p style="color:#666;font-size:13px">{'Refunded. ' if p['status'] == 'refunded' else ''}Computer-generated invoice.</p></body></html>"""
+
+
+@app.get("/api/billing/invoice/{order_id}")
+def api_invoice(order_id: str, ten: dict = Depends(get_current_tenant)):
+    from fastapi.responses import HTMLResponse
+    p = db.get_payment(order_id)
+    if not p or (p["tenant_id"] != ten["tenant_id"] and not is_admin(ten)) or not p["invoice_no"]:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    owner = db.get_tenant_by_id(p["tenant_id"]) or {"email": ""}
+    return HTMLResponse(invoice_html(p, owner["email"]))
+
+
+class PlansBody(BaseModel):
+    plans: list[dict]
+
+
+class GrantBody(BaseModel):
+    tenant_id: str = Field(max_length=40)
+    days: int = Field(ge=1, le=3650)
+    note: str = Field("", max_length=200)
+
+
+class RefundBody(BaseModel):
+    order_id: str = Field(max_length=50)
+    note: str = Field("", max_length=100)
+
+
+@app.get("/api/admin/billing")
+def api_admin_billing(_: dict = Depends(require_admin)):
+    return {"plans": db.plans(), "payments": db.payments_for(), **db.revenue(),
+            "enabled": billing.configured(), "mode": billing.mode()}
+
+
+@app.put("/api/admin/billing/plans")
+def api_admin_plans(body: PlansBody, ten: dict = Depends(require_admin)):
+    clean = []
+    for p in body.plans[:10]:
+        try:
+            pid, name, price, days = str(p["id"]), str(p["name"]).strip(), float(p["price"]), int(p["days"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Each plan needs id, name, price and days")
+        if not re.fullmatch(r"[a-z0-9_-]{2,40}", pid) or not name or not (1 <= price <= 100000) or not (1 <= days <= 3650):
+            raise HTTPException(status_code=400, detail=f"Check plan {pid}: id a-z0-9, price 1 to 100000, days 1 to 3650")
+        clean.append({"id": pid, "name": name[:80], "price": round(price, 2), "days": days})
+    if len({p["id"] for p in clean}) != len(clean):
+        raise HTTPException(status_code=400, detail="Plan ids must be different")
+    db.set_setting("plans", clean)
+    log.warning("plans changed by super admin %s", ten["email"])
+    return {"plans": clean}
+
+
+@app.post("/api/admin/billing/grant")
+def api_admin_grant(body: GrantBody, ten: dict = Depends(require_admin)):
+    if not db.grant_days(body.tenant_id, body.days, body.note or f"by {ten['email']}"):
+        raise HTTPException(status_code=404, detail="User not found")
+    log.warning("%d free days for %s by super admin %s", body.days, body.tenant_id, ten["email"])
+    return {"subscription": db.subscription(body.tenant_id)}
+
+
+@app.post("/api/admin/billing/refund")
+def api_admin_refund(body: RefundBody, ten: dict = Depends(require_admin)):
+    p = db.get_payment(body.order_id)
+    if not p or p["status"] != "paid" or p["amount"] <= 0:
+        raise HTTPException(status_code=400, detail="Only a paid order can be refunded")
+    try:
+        billing.refund(p["order_id"], "rf_" + secrets.token_hex(6), p["amount"], body.note or "Refund")
+    except Exception as exc:
+        log.error("cashfree refund failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Cashfree refused the refund. See the Cashfree dashboard.")
+    db.mark_refunded(p["order_id"], body.note or f"by {ten['email']}")
+    log.warning("refund %s (%.2f) by super admin %s", p["order_id"], p["amount"], ten["email"])
+    return {"ok": True}
 
 
 @app.get("/api/admin/overview")

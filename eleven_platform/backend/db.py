@@ -127,6 +127,24 @@ def init_db() -> None:
                 FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
             );
 
+            -- Plan purchases through Cashfree (prices GST-inclusive)
+            CREATE TABLE IF NOT EXISTS payments (
+                order_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                plan_id TEXT NOT NULL,
+                plan_name TEXT NOT NULL,
+                days INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'created',   -- created | paid | refunded | failed
+                invoice_no TEXT NOT NULL DEFAULT '',
+                customer_state TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                paid_at INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_payments_tenant ON payments(tenant_id);
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -268,7 +286,9 @@ def init_db() -> None:
             "device_inventory": [("lost", "INTEGER NOT NULL DEFAULT 0")],
             "memories": [("approved", "INTEGER NOT NULL DEFAULT 1")],
             "tenants": [("quiet_start", "TEXT NOT NULL DEFAULT ''"), ("quiet_end", "TEXT NOT NULL DEFAULT ''"),
-                        ("facts_scanned_at", "INTEGER NOT NULL DEFAULT 0")],
+                        ("facts_scanned_at", "INTEGER NOT NULL DEFAULT 0"),
+                        ("plan", "TEXT NOT NULL DEFAULT 'free'"), ("plan_until", "INTEGER NOT NULL DEFAULT 0"),
+                        ("phone", "TEXT NOT NULL DEFAULT ''"), ("billing_state", "TEXT NOT NULL DEFAULT ''")],
         }
         for table, columns in added.items():
             have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -948,6 +968,8 @@ def export_tenant(tenant_id: str) -> dict:
             "routines": rows("SELECT * FROM routines WHERE tenant_id = ?", tenant_id),
             "lists": rows("SELECT list_name, text, created_at FROM list_items WHERE tenant_id = ?", tenant_id),
             "memories": rows("SELECT text, approved, created_at FROM memories WHERE tenant_id = ?", tenant_id),
+            "payments": rows("SELECT order_id, plan_name, amount, status, invoice_no, created_at, paid_at FROM payments "
+                             "WHERE tenant_id = ?", tenant_id),
             "smart_devices": rows("SELECT * FROM smart_devices WHERE tenant_id = ?", tenant_id),
             "mesh_nodes": rows("SELECT * FROM mesh_nodes WHERE tenant_id = ?", tenant_id),
             "circles": rows("SELECT c.name, c.kind, m.role, m.joined_at FROM circle_members m JOIN circles c ON c.id = m.circle_id "
@@ -1185,3 +1207,114 @@ def delete_inbox_message(tenant_id: str, message_id: int) -> bool:
 def set_quiet_hours(tenant_id: str, start: str, end: str) -> None:
     with get_conn() as conn:
         conn.execute("UPDATE tenants SET quiet_start = ?, quiet_end = ? WHERE tenant_id = ?", (start, end, tenant_id))
+
+
+# ---------- Billing ----------
+DEFAULT_PLANS = [
+    {"id": "monthly", "name": "Harikson Plus (1 month)", "price": 199, "days": 30},
+    {"id": "yearly", "name": "Harikson Plus (1 year)", "price": 1999, "days": 365},
+]
+
+
+def plans() -> list[dict]:
+    return get_setting("plans", None) or DEFAULT_PLANS
+
+
+def create_payment(order_id: str, tenant_id: str, plan: dict, customer_state: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO payments (order_id, tenant_id, plan_id, plan_name, days, amount, customer_state, created_at) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     (order_id, tenant_id, plan["id"], plan["name"], plan["days"], plan["price"], customer_state, int(time.time())))
+
+
+def get_payment(order_id: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM payments WHERE order_id = ?", (order_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def _fy(ts: int) -> str:
+    t = time.gmtime(ts + 19800)  # India time
+    y = t.tm_year if t.tm_mon >= 4 else t.tm_year - 1
+    return f"{y}-{str(y + 1)[2:]}"
+
+
+def mark_paid(order_id: str, paid_amount: float) -> str:
+    """Activate once. Returns 'paid' (just now), 'already', 'mismatch' or 'unknown'."""
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # one activation even if webhook and verify race
+        p = conn.execute("SELECT * FROM payments WHERE order_id = ?", (order_id,)).fetchone()
+        if not p:
+            return "unknown"
+        if p["status"] in ("paid", "refunded"):
+            return "already"
+        if abs(float(paid_amount) - p["amount"]) > 0.01:
+            conn.execute("UPDATE payments SET status = 'failed', note = ? WHERE order_id = ?",
+                         (f"amount {paid_amount} != {p['amount']}", order_id))
+            return "mismatch"
+        fy = _fy(now)
+        n = conn.execute("SELECT COUNT(*) FROM payments WHERE invoice_no LIKE ?", (f"HK/{fy}/%",)).fetchone()[0] + 1
+        conn.execute("UPDATE payments SET status = 'paid', paid_at = ?, invoice_no = ? WHERE order_id = ?",
+                     (now, f"HK/{fy}/{n:05d}", order_id))
+        t = conn.execute("SELECT plan_until FROM tenants WHERE tenant_id = ?", (p["tenant_id"],)).fetchone()
+        conn.execute("UPDATE tenants SET plan = ?, plan_until = ? WHERE tenant_id = ?",
+                     (p["plan_id"], max(now, t["plan_until"]) + p["days"] * 86400, p["tenant_id"]))
+        return "paid"
+
+
+def mark_refunded(order_id: str, note: str) -> dict | None:
+    """Undo the days the payment added (never below now)."""
+    now = int(time.time())
+    with get_conn() as conn:
+        p = conn.execute("SELECT * FROM payments WHERE order_id = ? AND status = 'paid'", (order_id,)).fetchone()
+        if not p:
+            return None
+        conn.execute("UPDATE payments SET status = 'refunded', note = ? WHERE order_id = ?", (note[:200], order_id))
+        conn.execute("UPDATE tenants SET plan_until = MAX(?, plan_until - ?) WHERE tenant_id = ?",
+                     (now, p["days"] * 86400, p["tenant_id"]))
+        return dict(p)
+
+
+def grant_days(tenant_id: str, days: int, note: str) -> bool:
+    """Support credit: free days, recorded as a zero-amount payment."""
+    now = int(time.time())
+    with get_conn() as conn:
+        t = conn.execute("SELECT plan_until FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        if not t:
+            return False
+        conn.execute("INSERT INTO payments (order_id, tenant_id, plan_id, plan_name, days, amount, status, created_at, paid_at, note) "
+                     "VALUES (?, ?, 'credit', 'Free days (support)', ?, 0, 'paid', ?, ?, ?)",
+                     ("credit_" + secrets.token_hex(6), tenant_id, days, now, now, note[:200]))
+        conn.execute("UPDATE tenants SET plan = CASE WHEN plan = 'free' THEN 'credit' ELSE plan END, plan_until = ? WHERE tenant_id = ?",
+                     (max(now, t["plan_until"]) + days * 86400, tenant_id))
+        return True
+
+
+def subscription(tenant_id: str) -> dict:
+    with get_conn() as conn:
+        t = conn.execute("SELECT plan, plan_until, phone, billing_state FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    active = bool(t) and t["plan_until"] > time.time()
+    return {"plan": t["plan"] if active else "free", "until": t["plan_until"] if t else 0, "active": active,
+            "phone": t["phone"] if t else "", "billing_state": t["billing_state"] if t else ""}
+
+
+def set_billing_contact(tenant_id: str, phone: str, state: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tenants SET phone = ?, billing_state = ? WHERE tenant_id = ?", (phone, state, tenant_id))
+
+
+def payments_for(tenant_id: str | None = None, limit: int = 500) -> list[dict]:
+    q = ("SELECT p.*, t.email FROM payments p LEFT JOIN tenants t ON t.tenant_id = p.tenant_id "
+         + ("WHERE p.tenant_id = ? " if tenant_id else "WHERE p.status != 'created' ") + "ORDER BY p.created_at DESC LIMIT ?")
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(q, (tenant_id, limit) if tenant_id else (limit,))]
+
+
+def revenue() -> dict:
+    with get_conn() as conn:
+        one = lambda q, *a: conn.execute(q, a).fetchone()[0] or 0  # noqa: E731
+        return {"paid_total": one("SELECT SUM(amount) FROM payments WHERE status = 'paid'"),
+                "refunded_total": one("SELECT SUM(amount) FROM payments WHERE status = 'refunded'"),
+                "paid_30d": one("SELECT SUM(amount) FROM payments WHERE status = 'paid' AND paid_at > ?", int(time.time()) - 30 * 86400),
+                "active_subscribers": one("SELECT COUNT(*) FROM tenants WHERE plan_until > ?", int(time.time()))}

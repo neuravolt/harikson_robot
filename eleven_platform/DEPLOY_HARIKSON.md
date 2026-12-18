@@ -125,3 +125,27 @@ SMTP_FROM=Harikson <no-reply@neuravolt.in>
 
 Without it, reset requests are logged and no email goes out. Changing or resetting a password
 signs that account out everywhere. After this release everyone signs in once more.
+
+## Payments (Cashfree)
+
+Plan & Billing tab: prepaid plans paid through Cashfree (UPI, cards, net banking). Prices include
+18% GST; each paid order gets a GST invoice (CGST+SGST inside your state, IGST outside).
+
+1. Cashfree dashboard → Developers → API keys (start with **Test** keys).
+2. Whitelist the domain `harikson.neuravolt.in` in Cashfree (required for checkout).
+3. Add to `/etc/harikson.env`, then `pm2 restart harikson`:
+
+```
+CASHFREE_APP_ID=...
+CASHFREE_SECRET=...
+CASHFREE_ENV=sandbox          # production when going live, with live keys
+HARIKSON_BILLING_NAME=NeuraVolt Technology
+HARIKSON_BILLING_ADDRESS=...
+HARIKSON_BILLING_STATE=Delhi  # your registered state, decides CGST+SGST vs IGST
+HARIKSON_GSTIN=...
+```
+
+Each order sends Cashfree `notify_url = https://harikson.neuravolt.in/v1/cashfree/webhook`.
+A payment counts only when the server confirms it (signed webhook or Cashfree says PAID, and the
+amount matches). Admin → Billing: edit plans and prices, give free days, refund (through Cashfree).
+Plans do not auto-renew (Cashfree Subscriptions/autopay can come later).

@@ -496,4 +496,54 @@ with db.get_conn() as conn:
 assert "Microphone off" in tool("mute_mic", {}) and ws.sent[-1] == {"type": "config", "muted": True}
 assert [d for d in db.list_devices(boss_tid) if d["device_id"] == "PR-TOOLS"][0]["muted"] == 1
 
+# Billing: server confirms payments (never the browser); webhook needs a valid signature;
+# amount must match; one activation per order; admin plans, free days, refund
+import base64 as _b64, hashlib as _hl, hmac as _hm, billing  # noqa: E401,E402
+os.environ.pop("CASHFREE_APP_ID", None)
+assert c.post("/api/billing/order", json={"plan_id": "monthly", "phone": "9876543210", "state": "Delhi"}, headers=A).status_code == 503
+os.environ.update(CASHFREE_APP_ID="app", CASHFREE_SECRET="sec")
+orders = {}
+billing.create_order = lambda order_id, amount, *a, **k: orders.setdefault(order_id, {"amount": amount}) and {"payment_session_id": "sess_" + order_id}
+billing.get_order = lambda oid: {"order_status": orders[oid].get("status", "ACTIVE"), "order_amount": orders[oid]["amount"]}
+bad = {"plan_id": "monthly", "phone": "12345", "state": "Delhi"}
+assert c.post("/api/billing/order", json=bad, headers=A).status_code == 422
+assert c.post("/api/billing/order", json={**bad, "phone": "9876543210", "state": "Atlantis"}, headers=A).status_code == 400
+r = c.post("/api/billing/order", json={**bad, "phone": "+919876543210"}, headers=A).json()
+oid = r["order_id"]
+assert r["payment_session_id"] == "sess_" + oid
+assert c.post("/api/billing/verify", json={"order_id": oid}, headers=B).status_code == 404   # not B's order
+assert c.post("/api/billing/verify", json={"order_id": oid}, headers=A).json()["status"] == "created"  # not paid yet
+assert not c.get("/api/billing", headers=A).json()["subscription"]["active"]
+orders[oid]["status"] = "PAID"
+v = c.post("/api/billing/verify", json={"order_id": oid}, headers=A).json()
+assert v["status"] == "paid" and v["subscription"]["active"] and v["subscription"]["plan"] == "monthly"
+until = v["subscription"]["until"]
+def hook(body, secret="sec"):
+    raw = json.dumps(body).encode(); ts = "1700000000"
+    sig = _b64.b64encode(_hm.new(secret.encode(), ts.encode() + raw, _hl.sha256).digest()).decode()
+    return c.post("/v1/cashfree/webhook", content=raw, headers={"x-webhook-timestamp": ts, "x-webhook-signature": sig})
+paid_body = {"type": "PAYMENT_SUCCESS_WEBHOOK", "data": {"order": {"order_id": oid, "order_amount": 199}, "payment": {"payment_status": "SUCCESS"}}}
+assert hook(paid_body).status_code == 200
+assert db.subscription(tA)["until"] == until                           # same order twice: no extra days
+assert hook(paid_body, secret="wrong").status_code == 401
+r2 = c.post("/api/billing/order", json={**bad, "phone": "9876543210", "plan_id": "yearly"}, headers=A).json()["order_id"]
+hook({"data": {"order": {"order_id": r2, "order_amount": 1}, "payment": {"payment_status": "SUCCESS"}}})
+assert db.get_payment(r2)["status"] == "failed"                        # wrong amount never activates
+inv = c.get(f"/api/billing/invoice/{oid}", headers=A)
+assert inv.status_code == 200 and "HK/" in inv.text and "CGST" in inv.text and "168.64" in inv.text, inv.text[:400]
+assert c.get(f"/api/billing/invoice/{oid}", headers=B).status_code == 404
+assert c.get("/api/admin/billing", headers=A).status_code == 403
+ab = c.get("/api/admin/billing", headers=BOSS).json()
+assert ab["paid_total"] == 199 and ab["active_subscribers"] >= 1
+assert c.put("/api/admin/billing/plans", json={"plans": [{"id": "Bad Id", "name": "x", "price": 5, "days": 1}]}, headers=BOSS).status_code == 400
+assert c.put("/api/admin/billing/plans", json={"plans": [{"id": "monthly", "name": "Plus", "price": 249, "days": 30}]}, headers=BOSS).status_code == 200
+assert db.plans()[0]["price"] == 249
+assert c.post("/api/admin/billing/grant", json={"tenant_id": tB, "days": 7}, headers=BOSS).json()["subscription"]["active"]
+refunds = []
+billing.refund = lambda oid_, rid, amount, note: refunds.append((oid_, amount)) or {}
+assert c.post("/api/admin/billing/refund", json={"order_id": oid}, headers=A).status_code == 403
+assert c.post("/api/admin/billing/refund", json={"order_id": oid}, headers=BOSS).status_code == 200
+assert refunds == [(oid, 199)] and db.get_payment(oid)["status"] == "refunded" and not db.subscription(tA)["active"]
+assert c.post("/api/admin/billing/refund", json={"order_id": oid}, headers=BOSS).status_code == 400  # once
+
 print("all security checks passed")

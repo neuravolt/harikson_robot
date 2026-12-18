@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import Circles from './Circles.jsx'
+import Billing, { AdminBilling } from './Billing.jsx'
 
 const API = ''
 
@@ -8,6 +9,7 @@ const Icon = ({ name }) => {
     devices: 'M4 6h16v10H4zM8 20h8M12 16v4',
     automation: 'M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
     lists: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
+    billing: 'M1 4h22v16H1zM1 10h22',
     circle: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
     admin: 'M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z',
     mesh: 'M12 3v6M5.6 18l4.2-4.2M18.4 18l-4.2-4.2M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
@@ -23,7 +25,7 @@ const Icon = ({ name }) => {
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('eleven_jwt') || '')
   const [tenant, setTenant] = useState(null)
-  const [tab, setTab] = useState(() => new URLSearchParams(location.search).get('join') ? 'circle' : 'devices')
+  const [tab, setTab] = useState(() => { const q = new URLSearchParams(location.search); return q.get('join') ? 'circle' : q.get('order_id') ? 'billing' : 'devices' })
   const [isAdmin, setIsAdmin] = useState(false)
   const [llmStatus, setLlmStatus] = useState(null)
   const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
@@ -180,6 +182,7 @@ export default function App() {
     ['circle', 'Circle'],
     ['mesh', 'Smart Mesh'],
     ['settings', 'Personalize'],
+    ['billing', 'Plan & Billing'],
     ...(isAdmin ? [['admin', 'Admin']] : []),
   ]
 
@@ -489,6 +492,7 @@ export default function App() {
           </div>
         )}
 
+        {tab === 'billing' && <Billing req={req} notify={notify} token={token} />}
         {tab === 'circle' && <Circles req={req} notify={notify} devices={devices} me={tenant?.tenant_id} />}
 
         {tab === 'mesh' && (
@@ -798,6 +802,8 @@ export default function App() {
                 </table>
               </div>
             </div>
+
+            <AdminBilling req={req} notify={notify} token={token} users={adm.users} />
 
             <div className="card" style={{ marginTop: 18 }}>
               <div className="card-title"><h3>Users</h3><span className="badge accent">{adm.users.length}</span></div>
