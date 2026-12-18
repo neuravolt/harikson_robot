@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ import urllib.parse
 import wave
 
 import edge_tts
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -57,6 +58,7 @@ if "ELEVEN_JWT_SECRET" not in os.environ:
     log.warning("ELEVEN_JWT_SECRET not set - using a random secret; logins reset on restart")
 JWT_ALG = "HS256"
 
+PORTAL_URL = os.environ.get("HARIKSON_PORTAL", "https://harikson.neuravolt.in")
 # Super admins (comma-separated emails) can switch the AI provider in the portal
 ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("HARIKSON_ADMIN_EMAILS", "").split(",") if e.strip()}
 
@@ -849,6 +851,92 @@ async def api_admin_llm_check(body: LlmCheckBody, _: dict = Depends(require_admi
     return {"results": [{"provider": c["provider"], "model": c["model"], **r} for c, r in zip(cfgs, results)]}
 
 
+class LostBody(BaseModel):
+    lost: bool
+
+
+@app.get("/api/admin/overview")
+def api_admin_overview(_: dict = Depends(require_admin)):
+    return {**db.admin_overview(), "usage": db.usage_by_day(14), "live_robots": len(ACTIVE_DEVICES)}
+
+
+@app.get("/api/admin/users")
+def api_admin_users(_: dict = Depends(require_admin)):
+    return {"users": db.admin_users()}
+
+
+@app.get("/api/admin/robots")
+def api_admin_robots(_: dict = Depends(require_admin)):
+    return {"robots": db.admin_robots()}
+
+
+async def drop_robot(device_id: str) -> None:
+    for live in (ACTIVE_DEVICES.pop(device_id, None), PENDING_DEVICES.pop(device_id, None)):
+        if live:
+            try:
+                await live["ws"].close(code=4003)
+            except Exception:
+                pass
+
+
+@app.post("/api/admin/robots/{device_id}/lost")
+async def api_admin_robot_lost(device_id: str, body: LostBody, ten: dict = Depends(require_admin)):
+    if not db.admin_set_lost(device_id, body.lost):
+        raise HTTPException(status_code=404, detail="Not a factory-registered robot")
+    log.warning("robot %s marked %s by super admin %s", device_id, "LOST" if body.lost else "found", ten["email"])
+    if body.lost:
+        await drop_robot(device_id)
+    return {"device_id": device_id, "lost": body.lost}
+
+
+@app.get("/api/admin/firmware")
+def api_admin_firmware(_: dict = Depends(require_admin)):
+    return {"releases": db.list_releases()}
+
+
+@app.post("/api/admin/firmware")
+async def api_admin_firmware_upload(request: Request, version: str, ten: dict = Depends(require_admin)):
+    """Body = the app .bin (Arduino: Sketch -> Export Compiled Binary). Robots on older
+    firmware update when idle; a build that cannot reach the server rolls back."""
+    data = await request.body()
+    try:
+        rel = db.publish_release(data, version)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    log.warning("firmware %s published (%d bytes) by super admin %s", rel["version"], rel["size"], ten["email"])
+    return rel
+
+
+class FactoryBody(BaseModel):
+    device_ids: list[str]
+
+
+@app.post("/api/admin/factory")
+def api_admin_factory(body: FactoryBody, ten: dict = Depends(require_admin)):
+    """Add robots to the inventory. Each secret is shown once; the QR is the box sticker."""
+    import qrcode
+    import qrcode.image.svg
+
+    ids = [d.strip().upper() for d in body.device_ids if d.strip()]
+    if not ids or len(ids) > 200:
+        raise HTTPException(status_code=400, detail="Give 1 to 200 robot IDs")
+    for d in ids:
+        if not re.fullmatch(r"PR-[0-9A-F]{8}", d):
+            raise HTTPException(status_code=400, detail=f"{d}: IDs look like PR-927A9808 (from the robot's Serial)")
+    out = []
+    for d in ids:
+        try:
+            secret = db.add_inventory(d)
+        except sqlite3.IntegrityError:
+            out.append({"device_id": d, "error": "already in the inventory"})
+            continue
+        url = f"{PORTAL_URL}/?pair={d}"
+        svg = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage).to_string().decode()
+        out.append({"device_id": d, "secret": secret, "pair_url": url, "qr_svg": svg})
+    log.warning("factory: %d robots added by super admin %s", sum("secret" in o for o in out), ten["email"])
+    return {"robots": out}
+
+
 @app.put("/api/tenant/settings")
 def api_settings(body: SettingsBody, ten: dict = Depends(get_current_tenant)):
     updated = db.update_tenant_settings(ten["tenant_id"], body.owner_name, body.home_city, body.tts_voice, body.persona_prompt)
@@ -927,10 +1015,6 @@ def require_device(ten: dict, device_id: str) -> None:
 @app.get("/api/devices")
 def api_list_devices(ten: dict = Depends(get_current_tenant)):
     return {"devices": [public(d) for d in db.list_devices(ten["tenant_id"])]}
-
-
-class LostBody(BaseModel):
-    lost: bool
 
 
 @app.post("/api/devices/{device_id}/lost")

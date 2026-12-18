@@ -608,3 +608,97 @@ def set_setting(key: str, value) -> None:
     with get_conn() as conn:
         conn.execute("INSERT INTO app_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (key, json.dumps(value)))
+
+
+# ---------- Super admin ----------
+def admin_overview() -> dict:
+    day_ago = int(time.time()) - 86400
+    with get_conn() as conn:
+        one = lambda q, *a: conn.execute(q, a).fetchone()[0]  # noqa: E731
+        return {
+            "users": one("SELECT COUNT(*) FROM tenants"),
+            "robots_made": one("SELECT COUNT(*) FROM device_inventory"),
+            "robots_paired": one("SELECT COUNT(*) FROM devices"),
+            "robots_online": one("SELECT COUNT(*) FROM devices WHERE online = 1"),
+            "robots_lost": one("SELECT COUNT(*) FROM device_inventory WHERE lost = 1"),
+            "turns_24h": one("SELECT COUNT(*) FROM conversations WHERE created_at >= ?", day_ago),
+            "active_users_24h": one("SELECT COUNT(DISTINCT tenant_id) FROM conversations WHERE created_at >= ?", day_ago),
+        }
+
+
+def usage_by_day(days: int = 14) -> list[dict]:
+    """Voice turns per India-time day, oldest first."""
+    since = int(time.time()) - days * 86400
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT date(created_at + 19800, 'unixepoch') AS day, COUNT(*) AS turns, "
+            "COUNT(DISTINCT tenant_id) AS users FROM conversations WHERE created_at >= ? GROUP BY day ORDER BY day",
+            (since,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def admin_users(limit: int = 500) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT t.tenant_id, t.email, t.owner_name, t.home_city, t.created_at, "
+            "(SELECT COUNT(*) FROM devices d WHERE d.tenant_id = t.tenant_id) AS robots, "
+            "(SELECT MAX(created_at) FROM conversations c WHERE c.tenant_id = t.tenant_id) AS last_active "
+            "FROM tenants t ORDER BY t.created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def admin_robots(limit: int = 1000) -> list[dict]:
+    """Every robot: factory-made ones (inventory) and dev robots that only exist as paired devices."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT i.device_id, i.lost, i.created_at AS made_at, (i.token_hash != '') AS registered, "
+            "d.name, d.fw_version, d.online, d.last_seen, d.rssi, t.email AS owner "
+            "FROM device_inventory i LEFT JOIN devices d ON d.device_id = i.device_id "
+            "LEFT JOIN tenants t ON t.tenant_id = d.tenant_id "
+            "UNION ALL "
+            "SELECT d.device_id, 0, NULL, 1, d.name, d.fw_version, d.online, d.last_seen, d.rssi, t.email "
+            "FROM devices d LEFT JOIN tenants t ON t.tenant_id = d.tenant_id "
+            "WHERE d.device_id NOT IN (SELECT device_id FROM device_inventory) "
+            "ORDER BY device_id LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def admin_set_lost(device_id: str, lost: bool) -> bool:
+    """Support: block or unblock any factory-registered robot."""
+    with get_conn() as conn:
+        return conn.execute("UPDATE device_inventory SET lost = ?, pair_code = '' WHERE device_id = ?",
+                            (int(lost), device_id)).rowcount == 1
+
+
+def list_releases() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT version, sha256, size, created_at FROM firmware_releases").fetchall()
+    return sorted((dict(r) for r in rows), key=lambda r: version_key(r["version"]), reverse=True)
+
+
+APP_SLOT_BYTES = 0x600000  # partitions.csv app0/app1
+
+
+def publish_release(data: bytes, version: str) -> dict:
+    """Check and store an OTA build. Raises ValueError with the reason."""
+    version = version.strip()
+    if not version_key(version):
+        raise ValueError(f"bad version {version!r}, use numbers like 0.2.0")
+    if not data or data[0] != 0xE9:
+        raise ValueError("not an ESP32 app image (first byte must be 0xE9): use the app .bin, not the merged one")
+    if len(data) > APP_SLOT_BYTES:
+        raise ValueError("image bigger than the 6 MB app slot")
+    latest = latest_release()
+    if latest and version_key(version) <= version_key(latest["version"]):
+        raise ValueError(f"version must be higher than {latest['version']}")
+    os.makedirs(RELEASES_DIR, exist_ok=True)
+    tmp = os.path.join(RELEASES_DIR, f".{version}.bin.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, os.path.join(RELEASES_DIR, f"{version}.bin"))
+    sha = hashlib.sha256(data).hexdigest()
+    add_release(version, sha, len(data))
+    return {"version": version, "sha256": sha, "size": len(data)}

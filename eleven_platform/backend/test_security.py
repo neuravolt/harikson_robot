@@ -294,4 +294,38 @@ llm.HTTP.post = lambda *a, **k: FakeResp([
     'data: {"candidates":[{"content":{"parts":[{"text":"Sure. "},{"functionCall":{"name":"gesture","args":{"name":"wave"}}}]}}]}'])
 assert list(llm.stream_reply({"provider": "gemini"}, "s", [], server.TOOLS)) == ["Sure. ", {"tool": "gesture", "args": {"name": "wave"}}]
 
+# Super admin panel: admins only; firmware upload checked like release.py
+for path in ("/api/admin/overview", "/api/admin/users", "/api/admin/robots", "/api/admin/firmware"):
+    assert c.get(path, headers=A).status_code == 403, path
+    assert c.get(path, headers=BOSS).status_code == 200, path
+ov = c.get("/api/admin/overview", headers=BOSS).json()
+assert ov["users"] >= 3 and "usage" in ov
+users = c.get("/api/admin/users", headers=BOSS).json()["users"]
+assert all("password_hash" not in u for u in users) and any(u["email"] == "boss@x.in" for u in users)
+robots = c.get("/api/admin/robots", headers=BOSS).json()["robots"]
+assert any(r["device_id"] == "PR-2" for r in robots) and all("token" not in json.dumps(r) for r in robots)
+assert c.post("/api/admin/factory", json={"device_ids": ["PR-ABCDEF12"]}, headers=A).status_code == 403
+assert c.post("/api/admin/factory", json={"device_ids": ["bad id"]}, headers=BOSS).status_code == 400
+fac = c.post("/api/admin/factory", json={"device_ids": ["pr-abcdef12"]}, headers=BOSS).json()["robots"][0]
+assert fac["device_id"] == "PR-ABCDEF12" and len(fac["secret"]) > 30 and fac["qr_svg"].startswith("<svg")
+assert c.post("/api/admin/factory", json={"device_ids": ["PR-ABCDEF12"]}, headers=BOSS).json()["robots"][0]["error"]
+assert c.post("/v1/register", json={"device_id": "PR-ABCDEF12", "factory_secret": fac["secret"]}).status_code == 200
+assert c.post("/api/admin/robots/PR-ABCDEF12/lost", json={"lost": True}, headers=A).status_code == 403
+assert c.post("/api/admin/robots/PR-ABCDEF12/lost", json={"lost": True}, headers=BOSS).status_code == 200
+assert c.post("/v1/register", json={"device_id": "PR-ABCDEF12", "factory_secret": fac["secret"]}).status_code != 200
+assert c.post("/api/admin/robots/PR-ABCDEF12/lost", json={"lost": False}, headers=BOSS).status_code == 200
+assert c.post("/api/admin/robots/PR-NOPE/lost", json={"lost": True}, headers=BOSS).status_code == 404
+db.RELEASES_DIR = tempfile.mkdtemp()
+up = lambda data, v, h=BOSS: c.post(f"/api/admin/firmware?version={v}", content=data, headers=h)  # noqa: E731
+top = (db.latest_release() or {}).get("version", "0.0.0")
+nxt = ".".join(map(str, db.version_key(top)[:-1] + (db.version_key(top)[-1] + 1,)))
+assert up(b"\xe9" + b"x" * 100, "9.9.9", A).status_code == 403
+assert up(b"MZ" + b"x" * 100, nxt).status_code == 400          # not an ESP32 image
+assert up(b"\xe9" + b"x" * 100, "abc").status_code == 400       # bad version
+r = up(b"\xe9" + b"x" * 100, nxt)
+assert r.status_code == 200 and r.json()["size"] == 101, r.text
+assert up(b"\xe9" + b"x" * 100, nxt).status_code == 400        # not higher than the last
+assert c.get("/api/admin/firmware", headers=BOSS).json()["releases"][0]["version"] == nxt
+os.remove(os.path.join(db.RELEASES_DIR, f"{nxt}.bin"))
+
 print("all security checks passed")

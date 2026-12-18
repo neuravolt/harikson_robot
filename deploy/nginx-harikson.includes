@@ -25,6 +25,11 @@ location ^~ /v1/ {
 }
 
 # Portal API and built files
+location = /api/admin/firmware {   # firmware upload: up to the 6 MB app slot
+    proxy_pass http://127.0.0.1:8765;
+    include /etc/nginx/proxy_params;
+    client_max_body_size 7m;
+}
 location ^~ /api/ {
     proxy_pass http://127.0.0.1:8765;
     include /etc/nginx/proxy_params;

@@ -27,6 +27,10 @@ export default function App() {
   const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
   const [llmChecks, setLlmChecks] = useState(null)
   const [checking, setChecking] = useState(false)
+  const [adm, setAdm] = useState({ overview: null, robots: [], users: [], releases: [] })
+  const [fw, setFw] = useState({ file: null, version: '' })
+  const [factoryIds, setFactoryIds] = useState('')
+  const [factoryOut, setFactoryOut] = useState(null)
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ email: '', password: '', owner_name: 'Ajay', home_city: 'Delhi' })
   const [err, setErr] = useState('')
@@ -107,6 +111,18 @@ export default function App() {
 
   useEffect(() => { loadAll() }, [token])
 
+  async function loadAdmin() {
+    try {
+      const [ov, rb, us, fwl] = await Promise.all([
+        req('/api/admin/overview'), req('/api/admin/robots'), req('/api/admin/users'), req('/api/admin/firmware'),
+      ])
+      setAdm({ overview: ov, robots: rb.robots, users: us.users, releases: fwl.releases })
+    } catch (e) { notify(e.message) }
+  }
+  useEffect(() => { if (tab === 'admin' && isAdmin) loadAdmin() }, [tab, isAdmin])
+
+  const when = ts => ts ? new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
+
   function showLlm(st) {
     setLlmStatus(st)
     const cur = st.providers.find(p => p.name === st.active)
@@ -138,7 +154,7 @@ export default function App() {
     ['lists', 'Lists & Chat'],
     ['mesh', 'Smart Mesh'],
     ['settings', 'Personalize'],
-    ...(isAdmin ? [['admin', 'AI Provider']] : []),
+    ...(isAdmin ? [['admin', 'Admin']] : []),
   ]
 
   const primaryDev = devices[0]
@@ -494,6 +510,25 @@ export default function App() {
             }}>Save Personalization</button>
           </div>
         )}
+        {tab === 'admin' && isAdmin && adm.overview && (
+          <div className="card" style={{ marginBottom: 18 }}>
+            <div className="card-title"><h3>Overview</h3><button className="btn" onClick={loadAdmin}>Refresh</button></div>
+            <div className="row" style={{ gap: 28 }}>
+              {[['Users', adm.overview.users], ['Robots made', adm.overview.robots_made], ['Paired', adm.overview.robots_paired],
+                ['Online now', adm.overview.live_robots], ['Lost', adm.overview.robots_lost],
+                ['Voice turns, 24 h', adm.overview.turns_24h], ['Active users, 24 h', adm.overview.active_users_24h]].map(([k, v]) => (
+                <div key={k}><div style={{ fontSize: 26, fontWeight: 700 }}>{v}</div><div className="muted">{k}</div></div>
+              ))}
+            </div>
+            {adm.overview.usage.length > 0 && (
+              <table className="admin-table" style={{ marginTop: 16 }}>
+                <thead><tr><th>Day (IST)</th><th>Voice turns</th><th>Users</th></tr></thead>
+                <tbody>{[...adm.overview.usage].reverse().map(d => <tr key={d.day}><td>{d.day}</td><td>{d.turns}</td><td>{d.users}</td></tr>)}</tbody>
+              </table>
+            )}
+          </div>
+        )}
+
         {tab === 'admin' && isAdmin && llmStatus && (
           <div className="grid-2">
             <div className="card">
@@ -550,6 +585,99 @@ export default function App() {
               )}
             </div>
           </div>
+        )}
+
+        {tab === 'admin' && isAdmin && (
+          <>
+            <div className="card" style={{ marginTop: 18 }}>
+              <div className="card-title"><h3>Robots</h3><span className="badge accent">{adm.robots.length}</span></div>
+              <div style={{ overflowX: 'auto' }}>
+                <table className="admin-table">
+                  <thead><tr><th>ID</th><th>Owner</th><th>Name</th><th>Firmware</th><th>Status</th><th>Last seen</th><th></th></tr></thead>
+                  <tbody>{adm.robots.map(r => (
+                    <tr key={r.device_id}>
+                      <td>{r.device_id}</td><td>{r.owner || (r.registered ? 'not paired' : 'not registered')}</td><td>{r.name || '—'}</td>
+                      <td>{r.fw_version || '—'}</td>
+                      <td>{r.lost ? <b style={{ color: '#d33' }}>LOST</b> : r.online ? 'online' : 'offline'}</td>
+                      <td>{when(r.last_seen)}</td>
+                      <td>{r.made_at !== null && (
+                        <button className="btn" onClick={async () => {
+                          if (!r.lost && !confirm(`Block ${r.device_id}? It goes offline and cannot be used, reset or paired until unblocked.`)) return
+                          try { await req(`/api/admin/robots/${r.device_id}/lost`, { method: 'POST', body: JSON.stringify({ lost: !r.lost }) }) }
+                          catch (e) { notify(e.message); return }
+                          loadAdmin()
+                        }}>{r.lost ? 'Unblock' : 'Block'}</button>
+                      )}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="card" style={{ marginTop: 18 }}>
+              <div className="card-title"><h3>Users</h3><span className="badge accent">{adm.users.length}</span></div>
+              <div style={{ overflowX: 'auto' }}>
+                <table className="admin-table">
+                  <thead><tr><th>Email</th><th>Name</th><th>City</th><th>Robots</th><th>Joined</th><th>Last active</th></tr></thead>
+                  <tbody>{adm.users.map(u => (
+                    <tr key={u.tenant_id}><td>{u.email}</td><td>{u.owner_name}</td><td>{u.home_city}</td><td>{u.robots}</td>
+                      <td>{when(u.created_at)}</td><td>{when(u.last_active)}</td></tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="grid-2" style={{ marginTop: 18 }}>
+              <div className="card">
+                <div className="card-title"><h3>Firmware Update (OTA)</h3><span className="badge accent">all robots</span></div>
+                <p className="muted">Arduino IDE: Sketch → Export Compiled Binary, then pick the app .bin (not "merged"). The version must match FW_VERSION in that build. Robots update when idle and roll back by themselves if the build cannot reach the server.</p>
+                <label>App .bin file</label>
+                <input type="file" accept=".bin" onChange={e => setFw({ ...fw, file: e.target.files[0] || null })} />
+                <label>Version</label>
+                <input value={fw.version} placeholder={adm.releases[0] ? `higher than ${adm.releases[0].version}` : '0.2.0'} onChange={e => setFw({ ...fw, version: e.target.value })} />
+                <button className="btn" style={{ marginTop: 12, width: '100%' }} disabled={!fw.file || !fw.version} onClick={async () => {
+                  if (!confirm(`Publish firmware ${fw.version} to every robot?`)) return
+                  const res = await fetch(`${API}/api/admin/firmware?version=${encodeURIComponent(fw.version)}`, {
+                    method: 'POST', body: fw.file,
+                    headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` },
+                  })
+                  const data = await res.json().catch(() => ({}))
+                  if (!res.ok) { notify(data.detail || 'Upload failed'); return }
+                  notify(`Published ${data.version}`)
+                  setFw({ file: null, version: '' })
+                  loadAdmin()
+                }}>Publish</button>
+                <table className="admin-table" style={{ marginTop: 14 }}>
+                  <thead><tr><th>Version</th><th>Size</th><th>Published</th></tr></thead>
+                  <tbody>{adm.releases.map(r => <tr key={r.version}><td>{r.version}</td><td>{(r.size / 1048576).toFixed(2)} MB</td><td>{when(r.created_at)}</td></tr>)}</tbody>
+                </table>
+              </div>
+
+              <div className="card">
+                <div className="card-title"><h3>Factory: Add Robots</h3><span className="badge accent">secret shown once</span></div>
+                <p className="muted">One robot ID per line, as the robot prints on Serial ("[ID] PR-…"). Type each secret into its robot over Serial as F&lt;secret&gt;, and print its QR on the box.</p>
+                <textarea rows={4} value={factoryIds} placeholder="PR-927A9808" onChange={e => setFactoryIds(e.target.value)} />
+                <button className="btn" style={{ marginTop: 12, width: '100%' }} onClick={async () => {
+                  try {
+                    const r = await req('/api/admin/factory', { method: 'POST', body: JSON.stringify({ device_ids: factoryIds.split(/[\s,]+/).filter(Boolean) }) })
+                    setFactoryOut(r.robots); setFactoryIds(''); loadAdmin()
+                  } catch (e) { notify(e.message) }
+                }}>Add to Inventory</button>
+                {factoryOut && factoryOut.map(r => (
+                  <div key={r.device_id} className="list-row" style={{ marginTop: 12, display: 'block' }}>
+                    <b>{r.device_id}</b>
+                    {r.error ? <div style={{ color: '#d33' }}>{r.error}</div> : (<>
+                      <div className="muted">Secret (copy now, not shown again):</div>
+                      <code style={{ wordBreak: 'break-all', userSelect: 'all' }}>{r.secret}</code>
+                      <div className="row" style={{ marginTop: 8 }}>
+                        <a className="btn" download={`${r.device_id}.svg`} href={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(r.qr_svg)}>Download QR sticker</a>
+                      </div>
+                    </>)}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </>
         )}
       </main>
 

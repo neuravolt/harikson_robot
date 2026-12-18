@@ -406,3 +406,8 @@ input[type="range"]::-webkit-slider-thumb {
   }
   .mobile-nav button.active { color: var(--cyan); }
 }
+
+.admin-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.admin-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.admin-table td { padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.05); white-space: nowrap; }
+.admin-table .btn { padding: 4px 12px; font-size: 13px; }
