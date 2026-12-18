@@ -187,4 +187,7 @@ assert all(i["label"] != "old" for i in db.robot_alarms("PR-2"))  # fired alarms
 with db.get_conn() as conn:
     assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 8
 
+with db.get_conn() as conn:
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
 print("all security checks passed")
