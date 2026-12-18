@@ -67,15 +67,20 @@ Say each after the wake word:
 - [ ] Personalize → Memory shows it; add one from the app; ask the robot about it
 - [ ] "Forget my mother's birthday" → gone from the app
 
-## 6. Family circle and messages (needs two accounts)
+## 6. Circles, messages and memory (needs two accounts)
 
-- [ ] Account A: Personalize → Family Circle → invite B's email
-- [ ] Account B sees the invite → Accept
-- [ ] A's robot: "Send a message to <B's name>: dinner at 8" → B's robot says "Message from <A>: dinner at 8"
+- [ ] Account A: Circle tab → Create "College Gang" (graduation, college, batch, year) → Share link
+- [ ] Account B opens the link → code is filled in → Join
+- [ ] A's robot: "Send a message to College Gang: reunion on Sunday" → B's robot speaks it
 - [ ] B's robot off, send again, turn it on → it speaks the message after connecting
 - [ ] Two robots in one account: "Send a message to Kitchen Robot: come down"
-- [ ] Portal → Send a message (typed) works too
-- [ ] B removes A → messages are refused
+- [ ] B ticks Mute → messages wait in the inbox; "Harikson, play my messages" reads them
+- [ ] Personalize → Quiet Hours covering now → messages wait; Off → they are spoken
+- [ ] A makes B admin, A leaves → B is the owner now; Block → messages refused
+- [ ] Robot: "My sister's name is Priya" → it asks "Should I remember that?" → "yes" → appears in Memory
+- [ ] After an hour of chatting, Memory shows 💡 suggestions → Keep / No; Edit a memory
+- [ ] "What did I say about my exams?" → it finds the old conversation
+- [ ] Devices → History shows made / registered / paired; Unpair → robot asks to be paired again
 
 ## 7. Mic mute and offline
 
@@ -108,3 +113,15 @@ Say each after the wake word:
 ## 10. Lost robot
 
 - [ ] Devices → mark lost → robot disconnects; BOOT 8 s reset does not let anyone pair it; mark found → works
+
+## 11. Payments (Cashfree test keys first)
+
+- [ ] Keys in /etc/harikson.env (see DEPLOY_HARIKSON.md), domain whitelisted in Cashfree
+- [ ] Plan & Billing tab shows plans and "test mode"
+- [ ] Enter mobile + state → Pay with Cashfree → pay with Cashfree's test UPI/card → back on the site: "Payment received", plan active until a date
+- [ ] Cancel on the Cashfree page → "Payment not completed yet", plan unchanged
+- [ ] Invoice opens: number HK/2026-27/00001, CGST+SGST for your own state, IGST for another
+- [ ] Admin → Billing: revenue numbers; change a price → Plan & Billing shows it
+- [ ] Admin → Give 7 free days to an account → it shows active
+- [ ] Admin → Refund a test payment → status refunded, days removed, refund visible in Cashfree
+- [ ] Cashfree dashboard → Webhooks: test delivery to /v1/cashfree/webhook returns 200
