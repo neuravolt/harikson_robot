@@ -31,6 +31,10 @@ export default function App() {
   const [fw, setFw] = useState({ file: null, version: '' })
   const [factoryIds, setFactoryIds] = useState('')
   const [factoryOut, setFactoryOut] = useState(null)
+  const [memories, setMemories] = useState([])
+  const [newMemory, setNewMemory] = useState('')
+  const loadMemories = () => req('/api/memories').then(r => setMemories(r.memories)).catch(e => notify(e.message))
+  useEffect(() => { if (tab === 'settings' && token) loadMemories() }, [tab, token])
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ email: '', password: '', owner_name: 'Ajay', home_city: 'Delhi' })
   const [err, setErr] = useState('')
@@ -510,6 +514,27 @@ export default function App() {
               notify('Personalization saved!')
               loadAll()
             }}>Save Personalization</button>
+          </div>
+        )}
+        {tab === 'settings' && (
+          <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
+            <div className="card-title"><h3>Memory</h3><span className="badge accent">{memories.length} / 50</span></div>
+            <p className="muted">Say "Harikson, remember that…" or add it here. The robot uses these in its answers. Say "forget…" or delete here.</p>
+            {memories.map(m => (
+              <div className="list-row between" key={m.id}>
+                <span>{m.text}</span>
+                <button className="btn ghost" onClick={async () => {
+                  try { await req(`/api/memories/${m.id}`, { method: 'DELETE' }); loadMemories() } catch (e) { notify(e.message) }
+                }}>Delete</button>
+              </div>
+            ))}
+            <div className="row" style={{ marginTop: 10 }}>
+              <input style={{ flex: 1 }} value={newMemory} maxLength={200} placeholder="My mother's birthday is 5 March" onChange={e => setNewMemory(e.target.value)} />
+              <button className="btn" disabled={!newMemory.trim()} onClick={async () => {
+                try { await req('/api/memories', { method: 'POST', body: JSON.stringify({ text: newMemory }) }); setNewMemory(''); loadMemories() }
+                catch (e) { notify(e.message) }
+              }}>Add</button>
+            </div>
           </div>
         )}
         {tab === 'admin' && isAdmin && adm.overview && (

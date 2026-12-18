@@ -53,6 +53,15 @@ def init_db() -> None:
         conn.execute("PRAGMA journal_mode = WAL;")  # stored in the file, stays on
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_tenant ON memories(tenant_id);
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -702,3 +711,28 @@ def publish_release(data: bytes, version: str) -> dict:
     sha = hashlib.sha256(data).hexdigest()
     add_release(version, sha, len(data))
     return {"version": version, "sha256": sha, "size": len(data)}
+
+
+# ---------- Personal memory (facts the owner asked the robot to remember) ----------
+MEMORY_MAX = 50
+
+
+def list_memories(tenant_id: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT id, text, created_at FROM memories WHERE tenant_id = ? ORDER BY id", (tenant_id,))]
+
+
+def add_memory(tenant_id: str, text: str) -> dict | None:
+    """None when full."""
+    with get_conn() as conn:
+        if conn.execute("SELECT COUNT(*) FROM memories WHERE tenant_id = ?", (tenant_id,)).fetchone()[0] >= MEMORY_MAX:
+            return None
+        cur = conn.execute("INSERT INTO memories (tenant_id, text, created_at) VALUES (?, ?, ?)",
+                           (tenant_id, text, int(time.time())))
+        return {"id": cur.lastrowid, "text": text}
+
+
+def delete_memory(tenant_id: str, memory_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ?", (memory_id, tenant_id)).rowcount == 1

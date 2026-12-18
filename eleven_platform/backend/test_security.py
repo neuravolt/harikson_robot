@@ -186,7 +186,7 @@ assert all(i["label"] != "old" for i in db.robot_alarms("PR-2"))  # fired alarms
 
 # Indexes exist
 with db.get_conn() as conn:
-    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 8
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 9
 
 with db.get_conn() as conn:
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -347,5 +347,17 @@ assert "Devanagari" not in server._system_prompt(boss)
 assert server._extract_song_query("अरिजीत सिंह का गाना बजाओ") == "अरिजीत सिंह"
 assert server._extract_song_query("gaana bajao") == ""
 c.put("/api/admin/speech", json={"stt": "google", "tts": "edge"}, headers=BOSS)
+
+# Personal memory: by voice (tools) and portal; only the owner's own
+assert tool("remember", {"fact": "Mother's birthday is 5 March"}) == "Okay, I will remember that."
+mid = db.list_memories(boss_tid)[-1]["id"]
+assert "5 March" in server._system_prompt(boss) and f"{mid}: " in server._system_prompt(boss)
+assert c.get("/api/memories", headers=A).json()["memories"] == []           # other accounts see nothing
+assert c.delete(f"/api/memories/{mid}", headers=A).status_code == 404       # nor delete it
+r = c.post("/api/memories", json={"text": "Likes masala chai"}, headers=BOSS)
+assert r.status_code == 200 and len(c.get("/api/memories", headers=BOSS).json()["memories"]) == 2
+assert c.post("/api/memories", json={"text": ""}, headers=BOSS).status_code == 422
+assert tool("forget", {"id": mid}) == "Okay, I forgot it." and "could not find" in tool("forget", {"id": mid})
+assert c.delete(f"/api/memories/{r.json()['id']}", headers=BOSS).status_code == 200
 
 print("all security checks passed")

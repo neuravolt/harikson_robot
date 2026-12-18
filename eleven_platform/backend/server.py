@@ -292,6 +292,9 @@ def _system_prompt(tenant: dict, volume: int | None = None) -> str:
         extra += f" Robot volume now: {volume} percent."
     if tenant.get("persona_prompt"):
         extra += f" Persona: {tenant['persona_prompt']}."
+    mems = db.list_memories(tenant["tenant_id"]) if tenant.get("tenant_id") else []
+    if mems:
+        extra += " Things the owner asked you to remember (id: fact): " + "; ".join(f"{m['id']}: {m['text']}" for m in mems) + "."
     return (
         f"You are Harikson, a warm natural voice assistant like Alexa. Current local time in India: {now_str}.{extra} "
         + ("Always reply in natural, simple spoken Hindi written in Devanagari script (English words people "
@@ -299,7 +302,8 @@ def _system_prompt(tenant: dict, volume: int | None = None) -> str:
            else "Always reply in simple, natural English ")
         + "in 1 to 2 short spoken sentences with no markdown or symbols. "
         "Use conversation history to understand follow-up questions and pronouns. "
-        "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures and live weather. "
+        "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures, live weather "
+        "and memory. Save a memory only when the owner asks you to remember something. "
         "Never say you did one of these without calling its tool. When you call a tool, do not describe the action "
         "yourself: the robot speaks the confirmation. Numbers inside a question (like 50 percent of 200) are not volume commands."
     )
@@ -336,6 +340,10 @@ TOOLS = [
          "on": {"type": "boolean"}}, "required": ["device", "on"]}},
     {"name": "gesture", "description": "Move the robot's hand.",
      "parameters": {"type": "object", "properties": {"name": {"type": "string", "enum": ["wave", "raise"]}}, "required": ["name"]}},
+    {"name": "remember", "description": "Save a fact the owner asked you to remember, written as a short sentence about them.",
+     "parameters": {"type": "object", "properties": {"fact": {"type": "string", "description": "e.g. Mother's birthday is 5 March"}}, "required": ["fact"]}},
+    {"name": "forget", "description": "Delete a remembered fact the owner asked you to forget.",
+     "parameters": {"type": "object", "properties": {"id": {"type": "integer", "description": "the fact's id from the list you were given"}}, "required": ["id"]}},
     {"name": "get_weather", "description": "Live weather for a city (the home city if none is said).",
      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
 ]
@@ -450,6 +458,19 @@ async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict)
         g = "raise" if args.get("name") == "raise" else "wave"
         await ws.send_text(json.dumps({"type": "gesture", "name": g, "arm": "right"}))
         return "Sure!"
+    if name == "remember":
+        fact = re.sub(r"\s+", " ", str(args.get("fact") or "")).strip()[:200]
+        if not fact:
+            return "What should I remember?"
+        if not db.add_memory(tid, fact):
+            return f"My memory is full with {db.MEMORY_MAX} things. Please delete some in the app."
+        return "Okay, I will remember that."
+    if name == "forget":
+        try:
+            ok = db.delete_memory(tid, int(args.get("id")))
+        except (TypeError, ValueError):
+            ok = False
+        return "Okay, I forgot it." if ok else "I could not find that in my memory."
     if name == "get_weather":
         city = re.sub(r"[^A-Za-z .-]", "", str(args.get("city") or ""))[:40].strip()
         return await asyncio.to_thread(fetch_weather_sync, f"weather in {city}" if city else "weather", ten["home_city"]) or ""
@@ -965,6 +986,30 @@ def api_admin_factory(body: FactoryBody, ten: dict = Depends(require_admin)):
         out.append({"device_id": d, "secret": secret, "pair_url": url, "qr_svg": svg})
     log.warning("factory: %d robots added by super admin %s", sum("secret" in o for o in out), ten["email"])
     return {"robots": out}
+
+
+class MemoryBody(BaseModel):
+    text: str = Field(min_length=1, max_length=200)
+
+
+@app.get("/api/memories")
+def api_memories(ten: dict = Depends(get_current_tenant)):
+    return {"memories": db.list_memories(ten["tenant_id"]), "max": db.MEMORY_MAX}
+
+
+@app.post("/api/memories")
+def api_memory_add(body: MemoryBody, ten: dict = Depends(get_current_tenant)):
+    m = db.add_memory(ten["tenant_id"], body.text.strip())
+    if not m:
+        raise HTTPException(status_code=400, detail=f"Memory is full ({db.MEMORY_MAX}). Delete something first.")
+    return m
+
+
+@app.delete("/api/memories/{memory_id}")
+def api_memory_delete(memory_id: int, ten: dict = Depends(get_current_tenant)):
+    if not db.delete_memory(ten["tenant_id"], memory_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"ok": True}
 
 
 @app.put("/api/tenant/settings")
