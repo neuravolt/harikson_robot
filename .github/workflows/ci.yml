@@ -23,3 +23,29 @@ jobs:
       - name: Security checks
         working-directory: eleven_platform/backend
         run: python test_security.py
+
+  # CD: after the checks pass on main, the VPS pulls and restarts.
+  # Needs repo secret VPS_DEPLOY_KEY (private key whose public half may only
+  # run /usr/local/bin/harikson-deploy). Without it the job skips.
+  deploy:
+    needs: server
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy-vps
+    steps:
+      - name: Deploy to harikson.neuravolt.in
+        env:
+          KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "VPS_DEPLOY_KEY not set - skipping deploy"; exit 0; fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          echo "187.127.148.197 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhGWXdJexmQTvWZ++1ojk3ZZGd3fq26EFqdukshO76F" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes root@187.127.148.197
+      - name: Check live site
+        run: |
+          sleep 3
+          curl -fsS -o /dev/null -w "portal %{http_code}\n" https://harikson.neuravolt.in/
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" \
+            -d '{"device_id":"PR-CI","factory_secret":"x"}' https://harikson.neuravolt.in/v1/register)
+          echo "register (expect 401): $code"; [ "$code" = 401 ]

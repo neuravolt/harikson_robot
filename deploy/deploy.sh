@@ -10,7 +10,7 @@ git reset -q --hard origin/main
 (cd eleven_platform/frontend && npm ci --silent --no-audit --no-fund && npm run build --silent)
 pm2 restart harikson --update-env >/dev/null
 for i in $(seq 1 20); do
-  curl -fsS -o /dev/null http://127.0.0.1:8765/ && { echo "deployed $(git rev-parse --short HEAD)"; exit 0; }
+  curl -fs -o /dev/null http://127.0.0.1:8765/ && { echo "deployed $(git rev-parse --short HEAD)"; exit 0; }
   sleep 1
 done
 echo "server did not come up - check: pm2 logs harikson" >&2

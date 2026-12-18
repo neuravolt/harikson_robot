@@ -64,3 +64,20 @@ the owner marks it found. Owner and data are kept.
    rolls back to the old version by itself.
 
 Rollout is to every robot at once. Test on one robot first (release to a local server).
+
+## Live server (harikson.neuravolt.in)
+| What | Where |
+|---|---|
+| Code (git checkout) | `/var/www/fastuser/data/www/neuravolt.in/harikson` |
+| Settings and secrets | `/etc/harikson.env` (root only): JWT secret, DB path, `GEMINI_API_KEY` |
+| Database | `/var/lib/harikson/eleven.db`, daily backup to `/var/backups/harikson` (`/etc/cron.d/harikson-backup`) |
+| Python | `/var/lib/harikson/venv` |
+| Process | PM2 `harikson` -> `deploy/start.sh` -> uvicorn on 127.0.0.1:8765 |
+| nginx | `/etc/nginx/fastpanel2-sites/fastuser/harikson.neuravolt.in.includes` (copy of `deploy/nginx-harikson.includes`) |
+
+Every push to `main` that passes CI deploys automatically: GitHub logs in with the
+`VPS_DEPLOY_KEY` secret, which may only run `/usr/local/bin/harikson-deploy`
+(git pull, pip install, portal build, `pm2 restart harikson`).
+Manual deploy: `ssh root@187.127.148.197 harikson-deploy`. Logs: `pm2 logs harikson`.
+After editing `/etc/harikson.env`: `pm2 restart harikson --update-env`.
+
