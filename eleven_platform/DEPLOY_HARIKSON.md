@@ -173,3 +173,9 @@ Transcripts go to the speech provider and summaries to the AI provider chosen in
 - AI prices and the rupee rate start as defaults. Check them in Admin → AI → Prices.
 - The audit log keeps one year, with IP addresses. Admin → Overview → Health shows the last backup.
 - An update that fails or rolls back on 3 robots pauses by itself (Admin → Robots → Continue).
+
+## Robot calls
+
+Live audio passes through this server (nothing is stored; only who, when and how long). One call uses about
+256 kbit/s in and 256 kbit/s out per listener while someone talks. A restart or deploy ends running calls.
+`HARIKSON_CALL_RMS` (default 150) is how loud a voice must be to count as talking.

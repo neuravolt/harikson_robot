@@ -294,6 +294,18 @@ def init_db() -> None:
                 FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                peer TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                result TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                seconds INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_calls_tenant ON calls (tenant_id, id);
+
             -- One row per robot and update: how the rollout goes
             CREATE TABLE IF NOT EXISTS ota_status (
                 device_id TEXT NOT NULL,
@@ -458,6 +470,7 @@ def init_db() -> None:
                         ("plan", "TEXT NOT NULL DEFAULT 'free'"), ("plan_until", "INTEGER NOT NULL DEFAULT 0"),
                         ("phone", "TEXT NOT NULL DEFAULT ''"), ("billing_state", "TEXT NOT NULL DEFAULT ''"),
                         ("away", "INTEGER NOT NULL DEFAULT 0"), ("away_note", "TEXT NOT NULL DEFAULT ''"),
+                        ("call_mode", "TEXT NOT NULL DEFAULT 'receptionist'"),
                         ("suspended", "INTEGER NOT NULL DEFAULT 0")],  # from circles and messages, not from their own robot
         }
         for table, columns in added.items():
@@ -1173,6 +1186,7 @@ def export_tenant(tenant_id: str) -> dict:
                                   "WHERE tenant_id = ?" + NOT_PRIVATE + " ORDER BY id", tenant_id),
             "alarms": rows("SELECT device_id, kind, label, trigger_at, repeat_daily, enabled, fired FROM alarms WHERE tenant_id = ?", tenant_id),
             "routines": rows("SELECT * FROM routines WHERE tenant_id = ?", tenant_id),
+            "calls": rows("SELECT peer, direction, result, started_at, seconds FROM calls WHERE tenant_id = ? ORDER BY id", tenant_id),
             "lists": rows("SELECT list_name, text, created_at FROM list_items WHERE tenant_id = ?", tenant_id),
             "memories": rows("SELECT text, approved, created_at FROM memories WHERE tenant_id = ?" + NOT_PRIVATE, tenant_id),
             "family": rows("SELECT name, role, created_at FROM profiles WHERE tenant_id = ?", tenant_id),
@@ -1768,6 +1782,40 @@ def purge_voice() -> int:
 def set_away(tenant_id: str, on: bool, note: str = "") -> None:
     with get_conn() as conn:
         conn.execute("UPDATE tenants SET away = ?, away_note = ? WHERE tenant_id = ?", (int(on), note if on else "", tenant_id))
+
+
+# ---------- Calls (history only: call audio is never stored) ----------
+CALL_MODES = ("receptionist", "ring", "off")  # unanswered: take a message / just ring / nobody from outside
+
+
+def set_call_mode(tenant_id: str, mode: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tenants SET call_mode = ? WHERE tenant_id = ?", (mode, tenant_id))
+
+
+def ring_devices(tenant_id: str, circle_id: str | None) -> list[str]:
+    """Robots of this account that a call from this circle may ring (same choice as for messages)."""
+    with get_conn() as conn:
+        return [r[0] for r in conn.execute(
+            "SELECT d.device_id FROM devices d LEFT JOIN circle_members cm ON cm.circle_id = ? AND cm.tenant_id = d.tenant_id "
+            "WHERE d.tenant_id = ? AND COALESCE(cm.muted, 0) = 0 AND (cm.device_id IS NULL OR cm.device_id = d.device_id)",
+            (circle_id, tenant_id))]
+
+
+def add_call(tenant_id: str, peer: str, direction: str, result: str, started_at: int, seconds: int) -> None:
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone():
+            return  # account deleted during the call
+        conn.execute("INSERT INTO calls (tenant_id, peer, direction, result, started_at, seconds) VALUES (?,?,?,?,?,?)",
+                     (tenant_id, peer, direction, result, started_at, seconds))
+        conn.execute("DELETE FROM calls WHERE tenant_id = ? AND id NOT IN (SELECT id FROM calls WHERE tenant_id = ? ORDER BY id DESC LIMIT 200)",
+                     (tenant_id, tenant_id))
+
+
+def call_history(tenant_id: str, limit: int = 30) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT id, peer, direction, result, started_at, seconds FROM calls WHERE tenant_id = ? "
+                                              "ORDER BY id DESC LIMIT ?", (tenant_id, limit))]
 
 
 # ---------- Family profiles ----------

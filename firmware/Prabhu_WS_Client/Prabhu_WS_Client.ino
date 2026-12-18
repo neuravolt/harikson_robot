@@ -28,6 +28,8 @@
   (OTA: server "ota" -> download, SHA-256 check, 5 min mein confirm warna rollback)
   (/v1/register + NVS token ab hai: Serial "F<factory secret>")
   (Wi-Fi: NVS, setup page "Harikson-XXXX"; BOOT 3 s = Wi-Fi badlo)
+  (Call: robot-se-robot baat. Ek waqt ek taraf (speaker chalte waqt mic band).
+   BOOT chhota press = uthao / kaato, "Eleven" + "end call"/"mute" bhi chalta hai)
   (Mic mute: BOOT chhota press / app / "mic band karo"; offline = flash clip bolta hai)
 
   Libraries (Arduino Library Manager se install karo):
@@ -149,7 +151,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // apna token milta hai aur NVS mein save hota hai. Factory secret nahi hai to
 // dev robot ki tarah "test-token" use hota hai (server ELEVEN_ALLOW_TEST_TOKEN=1).
 #define DEVICE_TOKEN "test-token"
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 #define DEVICE_LANG "hi"
 
 // ===================== Pins =====================
@@ -540,6 +542,9 @@ int g_playTurn = -1;
 int g_volume = 70; // 0..100%, server "welcome"/"config" se aata hai
 bool g_micMuted = false; // privacy: wake word ignore (BOOT chhota press / app / voice), NVS "micmute"
 String g_owner = "";
+bool g_callLive = false;        // ghanti ya baat chal rahi hai (BOOT = uthao/kaato)
+volatile bool g_inCall = false; // baat chal rahi hai: mic khula, server audio aage bhejta hai
+bool g_cmdTurn = false;         // ye turn "Eleven" se shuru hua (robot se baat, call se nahi)
 
 // Login credentials (NVS namespace "harikson")
 Preferences prefs;
@@ -791,7 +796,7 @@ void printHelp() {
   Serial.println("           F<secret> = factory secret save karo (register "
                  "ke liye)   BOOT 8 s = factory reset");
   Serial.println("           BOOT chhota press = mic mute/unmute (alarm baj raha ho "
-                 "to alarm band)   BOOT 3 s = Wi-Fi setup");
+                 "to alarm band, call ho to uthao/kaato)   BOOT 3 s = Wi-Fi setup");
 }
 
 // ===================== HW-627 (DRV8833) Motors =====================
@@ -1033,7 +1038,7 @@ void micTask(void *) {
     int mode = g_micMode;
     float gain = g_gain;
     float gate = g_gate;
-    bool feedSr = (g_state == ST_IDLE || g_state == ST_SPEAKING);
+    bool feedSr = (g_state == ST_IDLE || g_state == ST_SPEAKING || g_inCall);
 
     if (g_state == ST_SPEAKING && rfPos >= rf.n) {
       if (xQueueReceive(refQ, &rf, 0) != pdTRUE) {
@@ -1187,10 +1192,19 @@ void stopPlayback() {
 }
 
 // ===================== Conversation =====================
+// Call mein mic khula rehta hai, tab bhi "Eleven" suno (end call / mute ke liye)
+void callWakeWord() {
+  if (g_inCall && g_srReady && g_state == ST_LISTENING && !g_cmdTurn) {
+    g_srCleanReq = true;
+    g_srActive = true;
+  }
+}
+
 void startTurn(bool isFollowup = false) {
-  if (g_micMuted) {
+  if (g_micMuted && !(g_inCall && isFollowup)) { // call mein turn khulta hai, awaaz zero jaati hai
     Serial.println("[TURN] Mic muted - ignore (BOOT chhota press = mic on)");
-    playTone(330.0f, 120, 6000.0f);
+    if (!isFollowup)
+      playTone(330.0f, 120, 6000.0f);
     scheduleSrRearm(500);
     return;
   }
@@ -1247,7 +1261,9 @@ void startTurn(bool isFollowup = false) {
   silenceMs = 0;
   listenMs = 0;
   g_noSpeechLimitMs = isFollowup ? FOLLOWUP_NO_SPEECH_MS : WAKE_NO_SPEECH_MS;
+  g_cmdTurn = !isFollowup;
   setState(ST_LISTENING);
+  callWakeWord();
 }
 
 void endListening(const char *why) {
@@ -1272,7 +1288,13 @@ void processMic() {
       continue;
     }
 
+    if (g_micMuted) { // bolte-bolte mute kiya: kuch bahar nahi jaata
+      memset(fr.s, 0, sizeof(fr.s));
+      fr.rms = 0;
+    }
     ws.sendBIN((uint8_t *)fr.s, FRAME_BYTES);
+    if (g_inCall && !g_cmdTurn)
+      continue; // call: chup hone par bhi mic khula, server turn sambhalta hai
 
     float minRms = max(VAD_MIN_RMS * (g_gain / 0.2f), 20.0f);
     float thr = max(noiseFloor * VAD_FACTOR, minRms);
@@ -1311,6 +1333,14 @@ void handleText(uint8_t *payload, size_t len) {
 
   if (!strcmp(type, "alarms")) {
     alarmsSet(doc["items"].as<JsonArrayConst>(), true);
+
+  } else if (!strcmp(type, "call")) {
+    const char *st = doc["state"] | "";
+    g_inCall = !strcmp(st, "active");
+    g_callLive = g_inCall || !strcmp(st, "ringing");
+    heardSpeech = false; // call khatam: khula mic normal chup-timer pe wapas
+    silenceMs = listenMs = 0;
+    callWakeWord();
 
   } else if (!strcmp(type, "ota")) {
     g_otaVersion = (const char *)(doc["version"] | "");
@@ -1645,7 +1675,7 @@ bool doOta() {
 
 void otaLoop() {
   otaWatchdog();
-  if (!g_otaPending || g_state != ST_IDLE || !g_token.length())
+  if (!g_otaPending || g_state != ST_IDLE || g_callLive || !g_token.length())
     return;
   g_otaPending = false;
   ws.dropLink(); // download ke dauran mic/speaker ka kaam nahi
@@ -1755,6 +1785,10 @@ void checkResetButton() {
       Serial.println("[ALARM] Band");
     } else if (pressedAt && !fired && millis() - pressedAt >= WIFI_HOLD_MS) {
       portalStart(10UL * 60 * 1000); // 3-8 s hold = Wi-Fi badlo (10 min)
+    } else if (pressedAt && !fired && g_callLive && millis() - pressedAt >= 50) {
+      JsonDocument d; // ghanti = uthao, baat = kaato
+      d["type"] = "call_button";
+      sendJson(d);
     } else if (pressedAt && !fired && millis() - pressedAt >= 50) {
       setMicMuted(!g_micMuted, true); // chhota press = mic band/chalu
     }
@@ -1806,6 +1840,7 @@ void onWsDisconnected() {
     }
   }
   wsConnected = false;
+  g_callLive = g_inCall = false; // wapas judne par server call ka haal phir batata hai
   if (g_state != ST_IDLE) {
     stopPlayback();
     setState(ST_IDLE);
@@ -2125,11 +2160,18 @@ void loop() {
     if (g_state == ST_SPEAKING) {
       if (g_followUpPending) {
         g_followUpPending = false;
-        g_followupAt = millis() + 450;
+        g_followupAt = millis() + (g_inCall ? 250 : 450);
       }
       setState(ST_IDLE);
     }
   }
+
+  // Call mein mic band reh gaya (koi message kho gaya) to 3 s baad khud kholo
+  static uint32_t callIdleAt = 0;
+  if (!g_inCall || g_state != ST_IDLE || g_followupAt)
+    callIdleAt = millis();
+  else if (millis() - callIdleAt > 3000)
+    startTurn(true);
 
   if (g_state == ST_WAIT_REPLY && millis() - waitStart > REPLY_WAIT_MS) {
     Serial.println("[TURN] Jawab nahi aaya - timeout");

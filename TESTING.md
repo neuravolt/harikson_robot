@@ -177,3 +177,16 @@ Say each after the wake word:
 - [ ] Admin → AI → cost per user; set the prices from your provider's page
 - [ ] Admin → Log shows what you just did
 - [ ] Firmware: publish to 10% → only some robots get it → raise to 100% → the rest get it at once if online
+
+## 16. Robot calls (two robots in different rooms, firmware 0.2.0)
+
+- [ ] "Eleven, call <name>" → the other robot rings and says who calls; their phone gets a notification
+- [ ] Say "answer" → both hear "Connected"; talk one at a time. Also try answering with a short BOOT press and in the app (Circle → Calls)
+- [ ] Both sides are clear, the first word is not cut, nobody hears their own voice back (echo)
+- [ ] A quiet voice gets through and a fan or TV does not block the line. If not: set `HARIKSON_CALL_RMS` in `/etc/harikson.env` (default 150; lower = more sensitive) and restart
+- [ ] "Eleven" + "mute", then "unmute", then "end call"
+- [ ] Nobody answers for 25 s → the caller is told that the message will be recorded → speak → "send" → it arrives as a voice message; "cancel" sends nothing
+- [ ] Say "decline" → the caller hears the same sentence as when nobody answers
+- [ ] Switch the Wi-Fi off and on during a call (under 30 s) → "You are back in the call"
+- [ ] Call a circle with three robots; one leaves and says "call back" → is in the call again
+- [ ] Away, quiet hours or "Do not take calls" → their robot stays silent

@@ -23,6 +23,11 @@ jobs:
       - name: Security checks
         working-directory: eleven_platform/backend
         run: python test_security.py
+      - name: Robot calls (simulated robots, current and older firmware)
+        working-directory: eleven_platform/backend
+        run: |
+          python test_calls.py old & old=$!
+          python test_calls.py new && wait $old
 
   # CD: after the checks pass on main, the VPS pulls and restarts.
   # Needs repo secret VPS_DEPLOY_KEY (private key whose public half may only

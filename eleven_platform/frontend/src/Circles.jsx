@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import Calls from './Calls.jsx'
 import { report } from './Help.jsx'
 import Vault, { Recorder } from './Vault.jsx'
 
@@ -46,9 +47,17 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
   const unheard = inbox.filter(m => !m.heard).length
   const when = ts => new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
 
+  const people = <>
+    {devices.map(d => <option key={d.device_id} value={d.name}>🤖 {d.name}</option>)}
+    {circles.map(c => <option key={c.id} value={c.name}>👥 {c.name} (everyone)</option>)}
+    {[...new Map(circles.flatMap(c => c.members).filter(m => m.tenant_id !== me).map(m => [m.tenant_id, m])).values()]
+      .map(m => <option key={m.tenant_id} value={m.name}>{m.name}</option>)}
+  </>
+
   return (
     <>
-      <div className="grid-2">
+      <Calls req={req} notify={notify} devices={devices} people={people} when={when} />
+      <div className="grid-2" style={{ marginTop: 18 }}>
         <div className="card">
           <div className="card-title"><h3>Join a Circle</h3></div>
           <p className="muted">Got an invite link or code from a friend? Enter the 8-letter code.</p>
@@ -159,10 +168,7 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
         <div className="row">
           <select value={msg.to} onChange={e => setMsg({ ...msg, to: e.target.value })}>
             <option value="">To…</option>
-            {devices.map(d => <option key={d.device_id} value={d.name}>🤖 {d.name}</option>)}
-            {circles.map(c => <option key={c.id} value={c.name}>👥 {c.name} (everyone)</option>)}
-            {[...new Map(circles.flatMap(c => c.members).filter(m => m.tenant_id !== me).map(m => [m.tenant_id, m])).values()]
-              .map(m => <option key={m.tenant_id} value={m.name}>{m.name}</option>)}
+            {people}
           </select>
           <input style={{ flex: 1 }} maxLength={300} value={msg.text} placeholder="Dinner is ready" onChange={e => setMsg({ ...msg, text: e.target.value })} />
           <button className="btn" disabled={!msg.to || !msg.text.trim()} onClick={async () => {

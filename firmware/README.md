@@ -85,9 +85,8 @@ Scanning it opens the portal with the robot's ID filled in; the owner types the 
 the robot speaks. The sticker holds no secret.
 
 ## Open items
-- Compile with `USE_TLS 1` and check "Sketch uses …" is under 85% of 6 MB (5.35 MB)
 - Test OTA + rollback on the real robot (release a build that cannot log in; it must roll back)
-- Opus audio, wake-word accuracy test, echo test
+- Opus audio, wake-word accuracy test, echo test in a real call (TESTING.md section 16)
 - Test the Wi-Fi setup page on the robot (Android and iPhone; robot needs 2.4 GHz Wi-Fi)
 
 ## Mic mute and offline reply
@@ -99,3 +98,13 @@ the robot speaks. The sticker holds no secret.
 - No internet: after the wake word the robot says "Sorry, I am offline right now. Please check
   the Wi-Fi." from a clip stored in flash (`offline_clip.h`, about 140 KB).
 
+## Calls (0.2.0)
+
+- One side talks at a time: the board has no echo-cancelling hardware, so the mic is not sent while the
+  speaker plays. The server decides whose turn it is (`server.py`, "Robot calls").
+- Server sends `{"type":"call","state":"ringing"|"active"|"ended"}`. While active the mic stays open between
+  sentences and "Eleven" still works for "end call", "mute" and "unmute".
+- Short BOOT press: answers when it rings, hangs up in a call (sends `{"type":"call_button"}`).
+- Muted mic: silence is sent, never sound.
+- Firmware 0.1.0 can call too, but its mic closes for a moment at every pause and BOOT only mutes.
+- Compiled size: 3.27 MB local, 3.36 MB with `USE_TLS 1` (53% of the 6 MB slot).
