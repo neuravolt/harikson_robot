@@ -1,0 +1,110 @@
+# Harikson: test checklist
+
+Everything below is built and deployed to https://harikson.neuravolt.in (server and portal).
+The firmware is in the repo; flash it once (step 0). Tick each line as you go.
+
+## Before testing (one time, on the VPS)
+
+Add to `/etc/harikson.env`, then run `pm2 restart harikson`:
+
+| Line | Needed for |
+|---|---|
+| `HARIKSON_ADMIN_EMAILS=you@example.com` | the Admin tab (your own login email) |
+| `GEMINI_API_KEY=...` (new key, the old one must be rotated) | AI answers (default provider) |
+| `ANTHROPIC_API_KEY=...` / `OPENAI_API_KEY=...` | optional: other AI providers, OpenAI speech |
+| `DEEPGRAM_API_KEY=...` | optional: faster paid listening |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | "Forgot password" emails |
+
+After this release everyone has to sign in once more (logins now end when a password changes).
+
+## 0. Flash the firmware
+
+- [ ] Arduino IDE, settings from `firmware/README.md` (ESP SR 16M, OPI PSRAM, Erase All Flash: Disabled)
+- [ ] Compiles. (Not compiled on my side: macOS blocks access to `Documents/Arduino/libraries`.)
+- [ ] Serial shows `[ID] PR-...` and connects
+
+## 1. Wi-Fi setup without an app
+
+- [ ] New robot / after BOOT 8 s reset: a Wi-Fi network `Harikson-XXXX` appears
+- [ ] Join it from an Android phone: the setup page opens by itself; pick the Wi-Fi and enter the password; the robot restarts and connects
+- [ ] Same on an iPhone
+- [ ] Wrong password: after about 20 s the setup network comes back
+- [ ] BOOT held 3–8 s: setup page opens again (to change Wi-Fi)
+
+## 2. Factory, pairing and QR (Admin tab)
+
+- [ ] Admin → Factory: paste the robot ID → secret shown once + QR sticker download
+- [ ] Serial: `F<secret>` → robot registers
+- [ ] Robot speaks a pair code; scanning the QR opens the portal with the robot ID filled in; enter the code → paired
+
+## 3. Voice commands (AI tools)
+
+Say each after the wake word:
+
+- [ ] "Set volume to 40" → volume changes. "What is 50 percent of 200?" → answers 100, volume unchanged
+- [ ] "Make it louder" / "Mute the volume"
+- [ ] "Set a timer for 2 minutes" → rings after 2 minutes, also with Wi-Fi off
+- [ ] "Wake me up at 6:30 every day" → shows in the app's alarms
+- [ ] "Remind me to take medicine at 9 pm"
+- [ ] "What alarms do I have?" / "Cancel the 6:30 alarm" / "Cancel all alarms"
+- [ ] "Add milk to my shopping list" / "Add call the plumber to my to-do list"
+- [ ] "Turn on the bedroom light" (a smart device from the app)
+- [ ] "Wave your hand" / "Raise your hand"
+- [ ] "What's the weather in Mumbai?" / "What's the weather?" (home city)
+- [ ] "Play Kesariya" / "Play a song" → asks which one
+
+## 4. Hindi
+
+- [ ] Personalize → Voice & Language → Swara or Madhur (Hindi) → Save
+- [ ] Speak in Hindi: the robot understands and replies in Hindi
+- [ ] "अरिजीत सिंह का गाना बजाओ" / "Arijit Singh ka gaana bajao" → plays
+- [ ] Switch back to an English voice → replies in English again
+
+## 5. Memory
+
+- [ ] "Remember that my mother's birthday is 5 March" → "Okay, I will remember that"
+- [ ] "When is my mother's birthday?" → 5 March
+- [ ] Personalize → Memory shows it; add one from the app; ask the robot about it
+- [ ] "Forget my mother's birthday" → gone from the app
+
+## 6. Family circle and messages (needs two accounts)
+
+- [ ] Account A: Personalize → Family Circle → invite B's email
+- [ ] Account B sees the invite → Accept
+- [ ] A's robot: "Send a message to <B's name>: dinner at 8" → B's robot says "Message from <A>: dinner at 8"
+- [ ] B's robot off, send again, turn it on → it speaks the message after connecting
+- [ ] Two robots in one account: "Send a message to Kitchen Robot: come down"
+- [ ] Portal → Send a message (typed) works too
+- [ ] B removes A → messages are refused
+
+## 7. Mic mute and offline
+
+- [ ] Short BOOT press → falling tone; the wake word only gives a low beep; the app shows Muted
+- [ ] Short press again → rising tone, works again
+- [ ] App → Mute Mic → robot mutes; robot restart → still muted
+- [ ] "Turn off your microphone" → mutes; turn it back on from the app
+- [ ] Unplug the router, say the wake word → "Sorry, I am offline right now..."
+- [ ] An alarm is ringing → short press stops the alarm (does not mute)
+
+## 8. Account (portal)
+
+- [ ] Register with a 4-character password → refused (8+)
+- [ ] Change password → other browsers/phones are signed out
+- [ ] Sign out → Forgot password? → email arrives (needs SMTP) → link → new password → sign in
+- [ ] Reset link used twice → second time refused
+- [ ] Download My Data → JSON file with your data, no passwords
+- [ ] Delete Account (test account only) → signed out; robot asks to be paired again
+
+## 9. Super admin (Admin tab, your email in HARIKSON_ADMIN_EMAILS)
+
+- [ ] Overview numbers and per-day voice turns
+- [ ] Robots list: block a test robot → it goes offline and cannot reconnect; unblock → works
+- [ ] Users list
+- [ ] AI Provider: switch Gemini / Claude / OpenAI → robot still answers; Latency Check shows times
+- [ ] Speech: switch listening to Deepgram or OpenAI (key needed) → robot still hears; break the key → falls back to free Google
+- [ ] Firmware (OTA): Arduino Sketch → Export Compiled Binary → upload the app `.bin` with a higher `FW_VERSION` → idle robot updates and stays on the new version
+- [ ] A non-admin account does not see the Admin tab
+
+## 10. Lost robot
+
+- [ ] Devices → mark lost → robot disconnects; BOOT 8 s reset does not let anyone pair it; mark found → works
