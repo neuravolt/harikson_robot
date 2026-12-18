@@ -346,10 +346,16 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"fact": {"type": "string", "description": "e.g. Mother's birthday is 5 March"}}, "required": ["fact"]}},
     {"name": "forget", "description": "Delete a remembered fact the owner asked you to forget.",
      "parameters": {"type": "object", "properties": {"id": {"type": "integer", "description": "the fact's id from the list you were given"}}, "required": ["id"]}},
-    {"name": "send_message", "description": "Send a spoken message to one of the owner's other robots, or to a family member in their circle.",
+    {"name": "send_message", "description": "Send a spoken message to one of the owner's other robots, to a person in one of their circles, or to a whole circle.",
      "parameters": {"type": "object", "properties": {
-         "to": {"type": "string", "description": "robot name or person's name"},
+         "to": {"type": "string", "description": "robot name, person's name or circle name"},
          "message": {"type": "string", "description": "the message, in the owner's words"}}, "required": ["to", "message"]}},
+    {"name": "play_messages", "description": "Read out the owner's new (unheard) messages.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "offer_memory", "description": "When the owner mentions a lasting personal fact (a birthday, a family member's name, a preference, a health need) WITHOUT asking you to remember it, offer to remember it. Do not use when they asked you to remember: use remember.",
+     "parameters": {"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"]}},
+    {"name": "search_conversations", "description": "Find what the owner said or asked earlier, by a few key words (\"what did I say about the doctor\").",
+     "parameters": {"type": "object", "properties": {"words": {"type": "string", "description": "1 to 3 key words"}}, "required": ["words"]}},
     {"name": "mute_mic", "description": "Turn the robot's microphone off for privacy. Only the button on the robot or the app turns it back on.",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "get_weather", "description": "Live weather for a city (the home city if none is said).",
@@ -482,6 +488,23 @@ async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict)
     if name == "send_message":
         r = await send_robot_message(ten, str(args.get("to") or ""), str(args.get("message") or ""), from_device=did)
         return r["say"]
+    if name == "play_messages":
+        n = await deliver_messages(did, force=True)  # takes over this turn while it speaks
+        return "" if n else "You have no new messages."
+    if name == "offer_memory":
+        fact = re.sub(r"\s+", " ", str(args.get("fact") or "")).strip()[:200]
+        if not fact:
+            return ""
+        state["pending_memory"] = fact
+        return f"Should I remember that {fact[0].lower() + fact[1:]}?"
+    if name == "search_conversations":
+        words = [w for w in re.findall(r"\w{3,}", str(args.get("words") or ""))][:3]
+        rows = db.search_conversations(tid, words)
+        if not rows:
+            return "I could not find that in our past conversations."
+        r = rows[0]
+        when = datetime.fromtimestamp(r["created_at"], IST).strftime("%B %d").replace(" 0", " ")
+        return f"On {when} you said: {r['user_text']}. And I answered: {r['reply_text']}"
     if name == "mute_mic":
         db.set_device_audio_state(tid, did, muted=True)
         await ws.send_text(json.dumps({"type": "config", "muted": True}))
@@ -641,50 +664,138 @@ async def push_tts_to_device(device_id: str, text: str, gesture: str | None = No
     return True
 
 
-async def deliver_messages(device_id: str) -> None:
-    """Speak queued messages on the robot, oldest first; each is removed once spoken."""
-    for msg in db.pending_messages(device_id):
-        if not await push_tts_to_device(device_id, f"Message from {msg['from_name']}: {msg['text']}"):
-            return  # offline again: the rest wait
-        db.delete_message(msg["id"])
+def greeting_for(ten: dict) -> str:
+    h = datetime.now(IST).hour
+    part = "Good morning" if 4 <= h < 12 else "Good afternoon" if h < 17 else "Good evening"
+    say = f"{part}, {ten.get('owner_name') or 'friend'}!"
+    end_of_day = int(datetime.now(IST).replace(hour=23, minute=59).timestamp())
+    today = [a for a in db.list_alarms(ten["tenant_id"]) if a["enabled"] and not a["fired"] and a["trigger_at"] <= end_of_day]
+    unheard = len(db.unheard_messages(ten["tenant_id"])) if ten.get("tenant_id") else 0
+    if today:
+        say += f" You have {len(today)} reminder{'s' * (len(today) > 1)} today."
+    if unheard:
+        say += f" You have {unheard} new message{'s' * (unheard > 1)}. Say play my messages."
+    return say + " How can I help?"
 
 
-def message_targets(ten: dict, to: str, from_device: str = "") -> tuple[str, list[str]]:
-    """(name to say, robot IDs) for a robot of this account or a circle member; ("", []) if none."""
+def in_quiet_hours(ten: dict) -> bool:
+    start, end = ten.get("quiet_start") or "", ten.get("quiet_end") or ""
+    if not start or not end:
+        return False
+    now = datetime.now(IST).strftime("%H:%M")
+    return start <= now < end if start < end else (now >= start or now < end)
+
+
+DELIVERING: set[str] = set()
+
+
+async def deliver_messages(device_id: str, force: bool = False) -> int:
+    """Speak this robot's unheard messages, oldest first, unless the owner's quiet hours are on.
+    force=True (owner asked "play my messages"): every unheard message, muted circles too."""
+    if device_id in DELIVERING:
+        return 0
+    entry = ACTIVE_DEVICES.get(device_id)
+    if not entry:
+        return 0
+    tid = entry["state"]["tenant_id"]
+    ten = db.get_tenant_by_id(tid) or {}
+    if not force and in_quiet_hours(ten):
+        return 0
+    DELIVERING.add(device_id)
+    spoken = 0
+    try:
+        for msg in (db.unheard_messages(tid) if force else db.messages_to_announce(device_id)):
+            where = f" in {c['name']}" if msg.get("circle_id") and (c := db.circle_detail(msg["circle_id"], tid)) else ""
+            if not await push_tts_to_device(device_id, f"Message from {msg['from_name']}{where}: {msg['text']}"):
+                break
+            db.mark_heard(tid, [msg["id"]])
+            spoken += 1
+    finally:
+        DELIVERING.discard(device_id)
+    return spoken
+
+
+def message_targets(ten: dict, to: str, from_device: str = "") -> tuple[str, list[dict]]:
+    """(name to say, [{to_tenant, to_device, circle_id}]) for: a robot of this account,
+    a whole circle by name, or a person in one of the owner's circles. ("", []) if none."""
     want = re.sub(r"\s+", " ", to).strip().lower()
+    tid = ten["tenant_id"]
     if not want:
         return "", []
-    for d in db.list_devices(ten["tenant_id"]):
-        if d["device_id"] != from_device and (want in d["name"].lower() or d["name"].lower() in want):
-            return d["name"], [d["device_id"]]
-    for m in db.circle_view(ten["tenant_id"])["members"]:
-        name = m["name"].lower()
-        if want in name or name in want or want == m["email"]:
-            return m["name"], [d["device_id"] for d in db.list_devices(m["tenant_id"])]
+    match = lambda name: bool(name) and (want == name.lower() or want in name.lower() or name.lower() in want)  # noqa: E731
+    for d in db.list_devices(tid):
+        if d["device_id"] != from_device and match(d["name"]):
+            return d["name"], [{"to_tenant": tid, "to_device": d["device_id"], "circle_id": None}]
+    circles = db.my_circles(tid)
+    for c in circles:
+        if match(c["name"]) or (want.endswith(" circle") and match(want[:-7])):
+            return c["name"], [{"to_tenant": m["tenant_id"], "to_device": None, "circle_id": c["id"]}
+                               for m in c["members"] if m["tenant_id"] != tid]
+    for c in circles:
+        for m in c["members"]:
+            if m["tenant_id"] != tid and match(m["name"]):
+                return m["name"], [{"to_tenant": m["tenant_id"], "to_device": None, "circle_id": c["id"]}]
     return "", []
 
 
 async def send_robot_message(ten: dict, to: str, text: str, from_device: str = "") -> dict:
     text = re.sub(r"\s+", " ", text).strip()[:300]
-    name, devices = message_targets(ten, to, from_device)
     if not text:
         return {"ok": False, "say": "What should the message say?"}
+    name, targets = message_targets(ten, to, from_device)
     if not name:
-        return {"ok": False, "say": "I could not find that robot or family member. Add family in the app under Family Circle."}
-    if not devices:
-        return {"ok": False, "say": f"{name} has no robot yet."}
+        return {"ok": False, "say": "I could not find that robot, person or circle. Join a circle in the app first."}
+    targets = [t for t in targets if not db.is_blocked(ten["tenant_id"], t["to_tenant"])]
+    if not targets:
+        return {"ok": False, "say": f"I cannot send messages to {name}."}
     live = 0
-    for d in devices:
-        db.queue_message(d, ten["owner_name"], text)
-        if d in ACTIVE_DEVICES:
-            live += 1
-            asyncio.create_task(deliver_messages(d))
-    log.info("message from account %s to %d robots (%d online)", ten["tenant_id"], len(devices), live)
+    for t in targets:
+        db.add_message(t["to_tenant"], ten["owner_name"], text, from_tenant=ten["tenant_id"],
+                       circle_id=t["circle_id"], to_device=t["to_device"])
+        for d in db.list_devices(t["to_tenant"]):
+            if d["device_id"] in ACTIVE_DEVICES:
+                live += 1
+                asyncio.create_task(deliver_messages(d["device_id"]))
+    log.info("message from account %s to %d accounts (%d robots online)", ten["tenant_id"], len(targets), live)
     return {"ok": True, "say": f"Message sent to {name}." if live else
-            f"Message saved. {name} will hear it when their robot is back online."}
+            f"Message saved. {name} will hear it when their robot is online."}
 
 
-# ===================== Automation / Scheduler Loop =====================
+# ---------- Memories the AI noticed by itself (owner approves) ----------
+FACT_PROMPT = ("From these lines a home assistant heard its owner say, list at most 3 lasting personal facts worth "
+               "remembering (names of family, birthdays and dates, likes and dislikes, health needs, routines). "
+               "Write each as one short sentence about the owner, one per line, no numbering. "
+               "Skip anything temporary, already obvious or about the assistant. If none, reply NONE.")
+
+
+def scan_facts_sync(t: dict) -> int:
+    """Suggest memories from new conversations; they wait in the portal until approved."""
+    now = int(time.time())
+    rows = db.conversations_since(t["tenant_id"], t["facts_scanned_at"])
+    db.mark_facts_scanned(t["tenant_id"], now)
+    lines = "\n".join(f"Owner: {r['user_text']}" for r in reversed(rows) if len(r["user_text"]) > 12)
+    if not lines:
+        return 0
+    try:
+        out = "".join(p for p in llm.stream_reply(llm_config(), FACT_PROMPT, [{"role": "user", "content": lines}])
+                      if isinstance(p, str))
+    except Exception as exc:
+        log.error("fact scan failed: %s", exc)
+        return 0
+    n = 0
+    for line in out.splitlines():
+        fact = line.strip(" -*\t.")
+        if 8 <= len(fact) <= 200 and fact.upper() != "NONE" and db.add_memory(t["tenant_id"], fact, approved=False):
+            n += 1
+    return n
+
+
+async def scan_facts_all() -> None:
+    for t in db.tenants_to_scan():
+        await asyncio.to_thread(scan_facts_sync, t)
+
+
+# ===================== Automation / Scheduler Loop =====================# ===================== Automation / Scheduler Loop =====================
 async def run_routine_actions(routine: dict) -> None:
     tid = routine["tenant_id"]
     did = routine["device_id"]
@@ -746,6 +857,12 @@ async def automation_loop() -> None:
                     rdict["actions"] = json.loads(rdict.pop("actions_json", "[]"))
                     conn.execute("UPDATE routines SET last_run_date = ? WHERE id = ?", (today, rdict["id"]))
                     asyncio.create_task(run_routine_actions(rdict))
+            if now_ts % 30 < 5:  # waiting messages (quiet hours over, robot idle again)
+                for did in list(ACTIVE_DEVICES):
+                    if db.messages_to_announce(did):  # ponytail: one query per online robot every 30 s
+                        asyncio.create_task(deliver_messages(did))
+            if now_ts % 3600 < 5:
+                asyncio.create_task(scan_facts_all())
         except Exception as exc:
             log.exception("scheduler failed: %s", exc)
         await asyncio.sleep(5.0)
@@ -1089,6 +1206,11 @@ async def api_admin_robot_lost(device_id: str, body: LostBody, ten: dict = Depen
     return {"device_id": device_id, "lost": body.lost}
 
 
+@app.get("/api/admin/robots/{device_id}/events")
+def api_admin_robot_events(device_id: str, _: dict = Depends(require_admin)):
+    return {"events": db.device_events(device_id)}
+
+
 @app.get("/api/admin/firmware")
 def api_admin_firmware(_: dict = Depends(require_admin)):
     return {"releases": db.list_releases()}
@@ -1141,9 +1263,21 @@ class MemoryBody(BaseModel):
     text: str = Field(min_length=1, max_length=200)
 
 
+class MemoryEditBody(BaseModel):
+    text: str | None = Field(None, min_length=1, max_length=200)
+    approved: bool | None = None
+
+
 @app.get("/api/memories")
 def api_memories(ten: dict = Depends(get_current_tenant)):
-    return {"memories": db.list_memories(ten["tenant_id"]), "max": db.MEMORY_MAX}
+    return {"memories": db.list_memories(ten["tenant_id"], approved_only=False), "max": db.MEMORY_MAX}
+
+
+@app.put("/api/memories/{memory_id}")
+def api_memory_edit(memory_id: int, body: MemoryEditBody, ten: dict = Depends(get_current_tenant)):
+    if not db.update_memory(ten["tenant_id"], memory_id, body.text.strip() if body.text else None, body.approved):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"ok": True}
 
 
 @app.post("/api/memories")
@@ -1161,38 +1295,158 @@ def api_memory_delete(memory_id: int, ten: dict = Depends(get_current_tenant)):
     return {"ok": True}
 
 
-class CircleInviteBody(BaseModel):
-    email: str = Field(min_length=3, max_length=254)
+class CircleBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    kind: str = Field("friends", pattern="^(friends|graduation)$")
+    college: str = Field("", max_length=120)
+    batch: str = Field("", max_length=60)
+    grad_year: int = Field(0, ge=0, le=2100)
+
+
+class CircleEditBody(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=60)
+    college: str | None = Field(None, max_length=120)
+    batch: str | None = Field(None, max_length=60)
+    grad_year: int | None = Field(None, ge=0, le=2100)
+
+
+class JoinBody(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
+
+
+class MembershipBody(BaseModel):
+    muted: bool | None = None
+    device_id: str | None = "-"   # "-" = unchanged, "" = any robot
+
+
+class RoleBody(BaseModel):
+    role: str = Field(pattern="^(admin|member)$")
+
+
+class BlockBody(BaseModel):
+    tenant_id: str = Field(max_length=40)
+
+
+def require_role(circle_id: str, ten: dict, *roles: str) -> str:
+    role = db.member_role(circle_id, ten["tenant_id"])
+    if not role:
+        raise HTTPException(status_code=404, detail="Circle not found")
+    if roles and role not in roles:
+        raise HTTPException(status_code=403, detail="Only the circle owner or admins can do that")
+    return role
+
+
+@app.get("/api/circles")
+def api_circles(ten: dict = Depends(get_current_tenant)):
+    return {"circles": db.my_circles(ten["tenant_id"]), "blocked": db.blocked_list(ten["tenant_id"])}
+
+
+@app.post("/api/circles")
+def api_circle_create(body: CircleBody, ten: dict = Depends(get_current_tenant)):
+    if len(db.my_circles(ten["tenant_id"])) >= 20:
+        raise HTTPException(status_code=400, detail="You can be in at most 20 circles")
+    return db.create_circle(ten["tenant_id"], body.name.strip(), body.kind, body.college.strip(), body.batch.strip(), body.grad_year)
+
+
+@app.post("/api/circles/join")
+def api_circle_join(body: JoinBody, ten: dict = Depends(get_current_tenant)):
+    c, why = db.join_circle(ten["tenant_id"], body.code)
+    if not c:
+        raise HTTPException(status_code=400, detail=why)
+    return c
+
+
+@app.put("/api/circles/{cid}")
+def api_circle_edit(cid: str, body: CircleEditBody, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten, "owner", "admin")
+    db.update_circle(cid, **body.model_dump())
+    return db.circle_detail(cid, ten["tenant_id"])
+
+
+@app.post("/api/circles/{cid}/code")
+def api_circle_code(cid: str, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten, "owner", "admin")
+    db.new_invite_code(cid)  # the old link stops working
+    return db.circle_detail(cid, ten["tenant_id"])
+
+
+@app.put("/api/circles/{cid}/me")
+def api_circle_me(cid: str, body: MembershipBody, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    dev = body.device_id
+    if dev not in ("-", ""):
+        require_device(ten, dev)
+    db.set_membership(cid, ten["tenant_id"], muted=body.muted, device_id="" if dev == "-" else (dev or None))
+    return db.circle_detail(cid, ten["tenant_id"])
+
+
+@app.delete("/api/circles/{cid}/me")
+def api_circle_leave(cid: str, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    db.leave_circle(cid, ten["tenant_id"])
+    return {"ok": True}
+
+
+@app.put("/api/circles/{cid}/members/{tid}")
+def api_circle_role(cid: str, tid: str, body: RoleBody, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten, "owner")
+    if not db.set_role(cid, tid, body.role):
+        raise HTTPException(status_code=404, detail="Not a member")
+    return db.circle_detail(cid, ten["tenant_id"])
+
+
+@app.delete("/api/circles/{cid}/members/{tid}")
+def api_circle_remove(cid: str, tid: str, ten: dict = Depends(get_current_tenant)):
+    me = require_role(cid, ten, "owner", "admin")
+    them = db.member_role(cid, tid)
+    if not them or them == "owner" or (me == "admin" and them == "admin") or tid == ten["tenant_id"]:
+        raise HTTPException(status_code=403, detail="You cannot remove this member")
+    db.leave_circle(cid, tid)
+    return db.circle_detail(cid, ten["tenant_id"])
+
+
+@app.delete("/api/circles/{cid}")
+def api_circle_delete(cid: str, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten, "owner")
+    db.delete_circle(cid)
+    return {"ok": True}
+
+
+@app.post("/api/blocks")
+def api_block(body: BlockBody, ten: dict = Depends(get_current_tenant)):
+    if body.tenant_id == ten["tenant_id"] or not db.share_circle(ten["tenant_id"], body.tenant_id):
+        raise HTTPException(status_code=404, detail="Not someone in your circles")
+    db.block_user(ten["tenant_id"], body.tenant_id)
+    return {"blocked": db.blocked_list(ten["tenant_id"])}
+
+
+@app.delete("/api/blocks/{tid}")
+def api_unblock(tid: str, ten: dict = Depends(get_current_tenant)):
+    db.unblock_user(ten["tenant_id"], tid)
+    return {"blocked": db.blocked_list(ten["tenant_id"])}
+
+
+@app.get("/api/messages")
+def api_inbox(ten: dict = Depends(get_current_tenant)):
+    return {"messages": db.inbox(ten["tenant_id"])}
+
+
+@app.post("/api/messages/read")
+def api_inbox_read(ten: dict = Depends(get_current_tenant)):
+    db.mark_heard(ten["tenant_id"])
+    return {"ok": True}
+
+
+@app.delete("/api/messages/{mid}")
+def api_inbox_delete(mid: int, ten: dict = Depends(get_current_tenant)):
+    if not db.delete_inbox_message(ten["tenant_id"], mid):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"ok": True}
 
 
 class MessageBody(BaseModel):
     to: str = Field(min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=300)
-
-
-@app.get("/api/circle")
-def api_circle(ten: dict = Depends(get_current_tenant)):
-    return db.circle_view(ten["tenant_id"])
-
-
-@app.post("/api/circle")
-def api_circle_invite(body: CircleInviteBody, ten: dict = Depends(get_current_tenant)):
-    db.circle_invite(ten["tenant_id"], body.email)
-    return {"ok": True, "note": "If that email has a Harikson account, they will see your invite in their app."}
-
-
-@app.post("/api/circle/{other}/accept")
-def api_circle_accept(other: str, ten: dict = Depends(get_current_tenant)):
-    if not db.circle_accept(ten["tenant_id"], other):
-        raise HTTPException(status_code=404, detail="No such invite")
-    return db.circle_view(ten["tenant_id"])
-
-
-@app.delete("/api/circle/{other}")
-def api_circle_remove(other: str, ten: dict = Depends(get_current_tenant)):
-    if not db.circle_remove(ten["tenant_id"], other):
-        raise HTTPException(status_code=404, detail="Not in your circle")
-    return db.circle_view(ten["tenant_id"])
 
 
 @app.post("/api/messages")
@@ -1281,6 +1535,35 @@ def require_device(ten: dict, device_id: str) -> None:
 @app.get("/api/devices")
 def api_list_devices(ten: dict = Depends(get_current_tenant)):
     return {"devices": [public(d) for d in db.list_devices(ten["tenant_id"])]}
+
+
+@app.delete("/api/devices/{device_id}")
+async def api_unpair(device_id: str, ten: dict = Depends(get_current_tenant)):
+    """Remove the robot from this account (to give it away): it asks to be paired again."""
+    if not db.unpair_device(ten["tenant_id"], device_id):
+        raise HTTPException(status_code=404, detail="Device not found for this tenant")
+    log.info("robot %s unpaired by account %s", device_id, ten["tenant_id"])
+    await drop_robot(device_id)
+    return {"ok": True}
+
+
+@app.get("/api/devices/{device_id}/events")
+def api_device_events(device_id: str, ten: dict = Depends(get_current_tenant)):
+    require_device(ten, device_id)
+    return {"events": db.device_events(device_id), "online": device_id in ACTIVE_DEVICES}
+
+
+class QuietBody(BaseModel):
+    start: str = Field("", pattern=r"^$|^([01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field("", pattern=r"^$|^([01]\d|2[0-3]):[0-5]\d$")
+
+
+@app.put("/api/tenant/quiet")
+def api_quiet(body: QuietBody, ten: dict = Depends(get_current_tenant)):
+    if bool(body.start) != bool(body.end) or (body.start and body.start == body.end):
+        raise HTTPException(status_code=400, detail="Set both times (different), or clear both")
+    db.set_quiet_hours(ten["tenant_id"], body.start, body.end)
+    return {"quiet_start": body.start, "quiet_end": body.end}
 
 
 @app.post("/api/devices/{device_id}/lost")
@@ -1455,9 +1738,20 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
         return
 
     norm = re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+    fact = state.pop("pending_memory", None)
+    if fact:
+        yes = re.fullmatch(r"(yes|yeah|yep|sure|ok|okay|please|yes please|haan|ha|han|haan ji|ji|ji haan|theek hai|thik hai|"
+                           r"remember it|do it|हाँ|हां|जी|हाँ जी|ठीक है)", norm or text.strip(" .!।"))
+        no = re.fullmatch(r"(no|nope|nah|no thanks|nahi|nahin|mat karo|नहीं|ना)", norm or text.strip(" .!।"))
+        if yes or no:
+            say = ("Okay, I will remember that." if db.add_memory(tid, fact) else "I already know that.") if yes \
+                else "Okay, I will not remember it."
+            db.add_conversation(tid, did, text, say, "memory")
+            await send_pcm_turn(ws, turn, await tts_pcm_async(say, voice), state, follow_up=True)
+            return
     if norm in GREETING_WORDS and not state["awaiting_song"]:
         await ws.send_text(json.dumps({"type": "gesture", "name": "wave", "arm": "right"}))
-        await send_pcm_turn(ws, turn, await tts_pcm_async(GREETING_TEXT, voice), state, follow_up=True)
+        await send_pcm_turn(ws, turn, await tts_pcm_async(greeting_for(ten), voice), state, follow_up=True)
         return
 
     question = re.sub(
@@ -1609,7 +1903,7 @@ async def device_ws(ws: WebSocket):
                 await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"],
                                                "muted": bool(dev.get("muted"))}))
                 await push_alarms(did)
-                if db.pending_messages(did):
+                if db.messages_to_announce(did):
                     asyncio.get_running_loop().call_later(3, lambda d=did: asyncio.create_task(deliver_messages(d)))
                 offer = ota_offer(str(m.get("fw") or "0.1.0"))
                 if offer:

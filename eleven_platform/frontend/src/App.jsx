@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import Circles from './Circles.jsx'
 
 const API = ''
 
@@ -7,6 +8,7 @@ const Icon = ({ name }) => {
     devices: 'M4 6h16v10H4zM8 20h8M12 16v4',
     automation: 'M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
     lists: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
+    circle: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
     admin: 'M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z',
     mesh: 'M12 3v6M5.6 18l4.2-4.2M18.4 18l-4.2-4.2M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
     settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
@@ -21,7 +23,7 @@ const Icon = ({ name }) => {
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('eleven_jwt') || '')
   const [tenant, setTenant] = useState(null)
-  const [tab, setTab] = useState('devices')
+  const [tab, setTab] = useState(() => new URLSearchParams(location.search).get('join') ? 'circle' : 'devices')
   const [isAdmin, setIsAdmin] = useState(false)
   const [llmStatus, setLlmStatus] = useState(null)
   const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
@@ -34,14 +36,10 @@ export default function App() {
   const [memories, setMemories] = useState([])
   const [newMemory, setNewMemory] = useState('')
   const loadMemories = () => req('/api/memories').then(r => setMemories(r.memories)).catch(e => notify(e.message))
-  const [circle, setCircle] = useState({ members: [], incoming: [], outgoing: [] })
-  const [inviteEmail, setInviteEmail] = useState('')
-  const [msg, setMsg] = useState({ to: '', text: '' })
-  const loadCircle = () => req('/api/circle').then(setCircle).catch(e => notify(e.message))
-  useEffect(() => { if (tab === 'settings' && token) { loadMemories(); loadCircle() } }, [tab, token])
-  async function circleAction(path, method) {
-    try { setCircle(await req(path, { method })) } catch (e) { notify(e.message) }
-  }
+  const [quiet, setQuiet] = useState({ start: '', end: '' })
+  const [devEvents, setDevEvents] = useState(null)
+  const [editMem, setEditMem] = useState(null)
+  useEffect(() => { if (tab === 'settings' && token) loadMemories() }, [tab, token])
   const [authMode, setAuthMode] = useState(() => new URLSearchParams(location.search).get('reset') ? 'reset' : 'login')
   const [resetToken] = useState(() => new URLSearchParams(location.search).get('reset') || '')
   const [authNote, setAuthNote] = useState('')
@@ -179,6 +177,7 @@ export default function App() {
     ['devices', 'Devices'],
     ['automation', 'Automation'],
     ['lists', 'Lists & Chat'],
+    ['circle', 'Circle'],
     ['mesh', 'Smart Mesh'],
     ['settings', 'Personalize'],
     ...(isAdmin ? [['admin', 'Admin']] : []),
@@ -298,6 +297,13 @@ export default function App() {
                       await req(`/api/devices/${primaryDev.device_id}/control`, { method: 'POST', body: JSON.stringify({ muted: !primaryDev.muted }) })
                       loadAll()
                     }}>{primaryDev.muted ? 'Unmute Mic' : 'Mute Mic'}</button>
+                    <button className="btn ghost" onClick={async () => {
+                      try { setDevEvents(devEvents ? null : (await req(`/api/devices/${primaryDev.device_id}/events`)).events) } catch (e) { notify(e.message) }
+                    }}>History</button>
+                    <button className="btn danger" onClick={async () => {
+                      if (!confirm(`Remove ${primaryDev.name} from your account? Its alarms are deleted and it will ask to be paired again (for example by a new owner).`)) return
+                      try { await req(`/api/devices/${primaryDev.device_id}`, { method: 'DELETE' }); notify('Robot removed'); loadAll() } catch (e) { notify(e.message) }
+                    }}>Unpair</button>
                     <button className={`btn ${primaryDev.lost ? 'ghost' : 'danger'}`} onClick={async () => {
                       const lost = !primaryDev.lost
                       if (lost && !confirm('Block this robot? It will go offline and nobody can use, reset or pair it until you mark it found.')) return
@@ -309,6 +315,19 @@ export default function App() {
                     }}>{primaryDev.lost ? 'Mark Found' : 'Mark Lost'}</button>
                   </div>
                 </div>
+
+                {devEvents && (
+                  <div style={{ marginTop: 16 }}>
+                    <div className="muted">Firmware {primaryDev.fw_version} · up {Math.round((primaryDev.uptime || 0) / 3600)} h · last seen {primaryDev.last_seen ? new Date(primaryDev.last_seen * 1000).toLocaleString('en-IN') : '—'}</div>
+                    {devEvents.length === 0 && <div className="muted">No history yet.</div>}
+                    {devEvents.map((e, i) => (
+                      <div className="list-row between" key={i}>
+                        <span>{e.event}{e.detail ? ` · ${e.detail}` : ''}</span>
+                        <span className="muted">{new Date(e.at * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid-2" style={{ marginTop: 22 }}>
                   <div>
@@ -470,6 +489,8 @@ export default function App() {
           </div>
         )}
 
+        {tab === 'circle' && <Circles req={req} notify={notify} devices={devices} me={tenant?.tenant_id} />}
+
         {tab === 'mesh' && (
           <div className="grid-2">
             <div className="card">
@@ -552,12 +573,33 @@ export default function App() {
           <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
             <div className="card-title"><h3>Memory</h3><span className="badge accent">{memories.length} / 50</span></div>
             <p className="muted">Say "Harikson, remember that…" or add it here. The robot uses these in its answers. Say "forget…" or delete here.</p>
-            {memories.map(m => (
+            {memories.filter(m => !m.approved).length > 0 && <div className="muted" style={{ margin: '8px 0' }}>Harikson noticed these in your conversations. Keep them?</div>}
+            {memories.filter(m => !m.approved).map(m => (
+              <div className="list-row between" key={m.id} style={{ borderStyle: 'dashed' }}>
+                <span>💡 {m.text}</span>
+                <div className="row">
+                  <button className="btn" onClick={async () => { try { await req(`/api/memories/${m.id}`, { method: 'PUT', body: JSON.stringify({ approved: true }) }); loadMemories() } catch (e) { notify(e.message) } }}>Keep</button>
+                  <button className="btn ghost" onClick={async () => { try { await req(`/api/memories/${m.id}`, { method: 'DELETE' }); loadMemories() } catch (e) { notify(e.message) } }}>No</button>
+                </div>
+              </div>
+            ))}
+            {memories.filter(m => m.approved).map(m => editMem?.id === m.id ? (
+              <div className="row" key={m.id} style={{ marginTop: 6 }}>
+                <input style={{ flex: 1 }} maxLength={200} value={editMem.text} onChange={e => setEditMem({ ...editMem, text: e.target.value })} />
+                <button className="btn" disabled={!editMem.text.trim()} onClick={async () => {
+                  try { await req(`/api/memories/${m.id}`, { method: 'PUT', body: JSON.stringify({ text: editMem.text }) }); setEditMem(null); loadMemories() } catch (e) { notify(e.message) }
+                }}>Save</button>
+                <button className="btn ghost" onClick={() => setEditMem(null)}>Cancel</button>
+              </div>
+            ) : (
               <div className="list-row between" key={m.id}>
                 <span>{m.text}</span>
-                <button className="btn ghost" onClick={async () => {
-                  try { await req(`/api/memories/${m.id}`, { method: 'DELETE' }); loadMemories() } catch (e) { notify(e.message) }
-                }}>Delete</button>
+                <div className="row">
+                  <button className="btn ghost" onClick={() => setEditMem({ id: m.id, text: m.text })}>Edit</button>
+                  <button className="btn ghost" onClick={async () => {
+                    try { await req(`/api/memories/${m.id}`, { method: 'DELETE' }); loadMemories() } catch (e) { notify(e.message) }
+                  }}>Delete</button>
+                </div>
               </div>
             ))}
             <div className="row" style={{ marginTop: 10 }}>
@@ -571,48 +613,18 @@ export default function App() {
         )}
         {tab === 'settings' && (
           <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
-            <div className="card-title"><h3>Family Circle &amp; Messages</h3><span className="badge accent">{circle.members.length} family</span></div>
-            <p className="muted">Family in your circle can send spoken messages to your robots, and you to theirs: "Harikson, send a message to Sunita: dinner at 8." Your own robots can message each other by name. A robot that is offline hears it when it is back.</p>
-            {circle.incoming.map(m => (
-              <div className="list-row between" key={m.tenant_id}>
-                <span><b>{m.name}</b> ({m.email}) wants to join your circle</span>
-                <div className="row">
-                  <button className="btn" onClick={() => circleAction(`/api/circle/${m.tenant_id}/accept`, 'POST')}>Accept</button>
-                  <button className="btn ghost" onClick={() => circleAction(`/api/circle/${m.tenant_id}`, 'DELETE')}>Decline</button>
-                </div>
-              </div>
-            ))}
-            {circle.members.map(m => (
-              <div className="list-row between" key={m.tenant_id}>
-                <span><b>{m.name}</b> <span className="muted">{m.email}</span></span>
-                <button className="btn ghost" onClick={() => { if (confirm(`Remove ${m.name} from your circle?`)) circleAction(`/api/circle/${m.tenant_id}`, 'DELETE') }}>Remove</button>
-              </div>
-            ))}
-            {circle.outgoing.map(m => (
-              <div className="list-row between" key={m.tenant_id}>
-                <span className="muted">Invited {m.email}, waiting</span>
-                <button className="btn ghost" onClick={() => circleAction(`/api/circle/${m.tenant_id}`, 'DELETE')}>Cancel</button>
-              </div>
-            ))}
-            <div className="row" style={{ marginTop: 10 }}>
-              <input style={{ flex: 1 }} type="email" value={inviteEmail} placeholder="Their Harikson account email" onChange={e => setInviteEmail(e.target.value)} />
-              <button className="btn" disabled={!inviteEmail.includes('@')} onClick={async () => {
-                try { const r = await req('/api/circle', { method: 'POST', body: JSON.stringify({ email: inviteEmail }) }); notify(r.note); setInviteEmail(''); loadCircle() }
-                catch (e) { notify(e.message) }
-              }}>Invite</button>
-            </div>
-            <label style={{ marginTop: 16 }}>Send a message</label>
+            <div className="card-title"><h3>Quiet Hours</h3></div>
+            <p className="muted">During these hours robots do not announce messages (they wait). Alarms still ring.</p>
             <div className="row">
-              <select value={msg.to} onChange={e => setMsg({ ...msg, to: e.target.value })}>
-                <option value="">To…</option>
-                {devices.map(d => <option key={d.device_id} value={d.name}>{d.name}</option>)}
-                {circle.members.map(m => <option key={m.tenant_id} value={m.email}>{m.name}</option>)}
-              </select>
-              <input style={{ flex: 1 }} maxLength={300} value={msg.text} placeholder="Dinner is ready" onChange={e => setMsg({ ...msg, text: e.target.value })} />
-              <button className="btn" disabled={!msg.to || !msg.text.trim()} onClick={async () => {
-                try { const r = await req('/api/messages', { method: 'POST', body: JSON.stringify(msg) }); notify(r.detail); setMsg({ ...msg, text: '' }) }
-                catch (e) { notify(e.message) }
-              }}>Send</button>
+              <input type="time" value={quiet.start || tenant?.quiet_start || ''} onChange={e => setQuiet({ start: e.target.value, end: quiet.end || tenant?.quiet_end || '' })} />
+              <span>to</span>
+              <input type="time" value={quiet.end || tenant?.quiet_end || ''} onChange={e => setQuiet({ start: quiet.start || tenant?.quiet_start || '', end: e.target.value })} />
+              <button className="btn" onClick={async () => {
+                try { await req('/api/tenant/quiet', { method: 'PUT', body: JSON.stringify(quiet) }); notify('Quiet hours saved'); loadAll() } catch (e) { notify(e.message) }
+              }}>Save</button>
+              <button className="btn ghost" onClick={async () => {
+                try { await req('/api/tenant/quiet', { method: 'PUT', body: JSON.stringify({ start: '', end: '' }) }); setQuiet({ start: '', end: '' }); notify('Quiet hours off'); loadAll() } catch (e) { notify(e.message) }
+              }}>Off</button>
             </div>
           </div>
         )}

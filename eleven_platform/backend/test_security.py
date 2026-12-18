@@ -186,7 +186,7 @@ assert all(i["label"] != "old" for i in db.robot_alarms("PR-2"))  # fired alarms
 
 # Indexes exist
 with db.get_conn() as conn:
-    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 10
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] >= 12
 
 with db.get_conn() as conn:
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -360,7 +360,7 @@ assert c.post("/api/memories", json={"text": ""}, headers=BOSS).status_code == 4
 assert tool("forget", {"id": mid}) == "Okay, I forgot it." and "could not find" in tool("forget", {"id": mid})
 assert c.delete(f"/api/memories/{r.json()['id']}", headers=BOSS).status_code == 200
 
-# Family circle and robot messages: both sides must agree; offline robots get them later
+# Circles: invite code joins; roles; messages by person, circle or own robot; block; mute; quiet hours
 tid_of = lambda h: server.jwt.decode(h["Authorization"][7:], server.JWT_SECRET, algorithms=["HS256"])["sub"]  # noqa: E731
 tA, tB = tid_of(A), tid_of(B)
 with db.get_conn() as conn:
@@ -369,31 +369,86 @@ with db.get_conn() as conn:
         conn.execute("INSERT INTO devices (device_id, tenant_id, name, device_token) VALUES (?, ?, ?, ?)", (did, t, n, "x" * 40))
 tenA = db.get_tenant_by_id(tA)
 send = lambda to, text, h=A: c.post("/api/messages", json={"to": to, "text": text}, headers=h)  # noqa: E731
-assert send("Sunita", "hello").status_code == 400                     # not in circle yet
-assert c.post("/api/circle", json={"email": "nobody@x.in"}, headers=A).json()["ok"]  # no account leak
-assert c.post("/api/circle", json={"email": "b@x.in"}, headers=A).status_code == 200
-assert send("Sunita", "hello").status_code == 400                     # invited, not accepted
-assert c.get("/api/circle", headers=B).json()["incoming"][0]["tenant_id"] == tA
-assert c.post(f"/api/circle/{tA}/accept", headers=A).status_code == 404  # only the invited side accepts
-assert c.post(f"/api/circle/{tA}/accept", headers=B).status_code == 200
+assert send("Sunita", "hello").status_code == 400                     # no shared circle
+circ = c.post("/api/circles", json={"name": "College Gang", "kind": "graduation", "college": "IIT", "grad_year": 2026}, headers=A).json()
+assert circ["my_role"] == "owner" and len(circ["invite_code"]) == 8
+assert c.post("/api/circles/join", json={"code": "WRONGCOD"}, headers=B).status_code == 400
+joined = c.post("/api/circles/join", json={"code": circ["invite_code"].lower()}, headers=B).json()
+assert joined["my_role"] == "member" and "invite_code" not in joined     # members do not see the code
+assert c.post("/api/circles/join", json={"code": circ["invite_code"]}, headers=B).status_code == 400  # twice
+cid = circ["id"]
+assert c.post(f"/api/circles/{cid}/code", headers=B).status_code == 403  # member cannot reset the code
+assert c.delete(f"/api/circles/{cid}/members/{tA}", headers=B).status_code == 403
+assert c.get(f"/api/circles", headers=C).json()["circles"] == [] if (C := auth("c@x.in")) else False
+assert c.put(f"/api/circles/{cid}", json={"name": "x"}, headers=C).status_code == 404  # outsiders see nothing
 r = send("sunita", "Dinner at 8")
-assert r.status_code == 200 and "back online" in r.json()["detail"], r.text
-assert [m["text"] for m in db.pending_messages("PR-MSG-B")] == ["Dinner at 8"]
-assert db.pending_messages("PR-MSG-B")[0]["from_name"] == tenA["owner_name"]
-assert send("kitchen", "Come down", h=A).status_code == 200 and db.pending_messages("PR-MSG-A")
+assert r.status_code == 200 and "online" in r.json()["detail"], r.text
+inboxB = c.get("/api/messages", headers=B).json()["messages"]
+assert inboxB[0]["text"] == "Dinner at 8" and inboxB[0]["circle_name"] == "College Gang" and not inboxB[0]["heard"]
+assert send("College Gang", "Reunion?").status_code == 200              # whole circle
+assert [m["text"] for m in db.messages_to_announce("PR-MSG-B")] == ["Dinner at 8", "Reunion?"]
+c.put(f"/api/circles/{cid}/me", json={"muted": True}, headers=B)
+assert db.messages_to_announce("PR-MSG-B") == [] and len(db.unheard_messages(tB)) == 2  # muted: inbox only
+c.put(f"/api/circles/{cid}/me", json={"muted": False, "device_id": "PR-MSG-A"}, headers=B)  # not B's robot
+assert c.put(f"/api/circles/{cid}/me", json={"device_id": "PR-MSG-A"}, headers=B).status_code == 404
+assert send("kitchen", "Come down").status_code == 200                 # own robots
+assert [m["text"] for m in db.messages_to_announce("PR-MSG-A")] == ["Come down"]
+assert db.messages_to_announce("PR-MSG-A2") == []                      # only the robot it was for
 assert server.message_targets(tenA, "kitchen robot", from_device="PR-MSG-A")[1] == []  # not to itself
 spoken = []
 async def fake_push(did, text, **k):
     spoken.append((did, text)); return True
 real_push, server.push_tts_to_device = server.push_tts_to_device, fake_push
-asyncio.run(server.deliver_messages("PR-MSG-B"))
+server.ACTIVE_DEVICES["PR-MSG-B"] = {"ws": None, "state": {"tenant_id": tB}}
+with db.get_conn() as conn:
+    conn.execute("UPDATE tenants SET quiet_start = '00:00', quiet_end = '23:59' WHERE tenant_id = ?", (tB,))
+assert asyncio.run(server.deliver_messages("PR-MSG-B")) == 0           # quiet hours
+assert asyncio.run(server.deliver_messages("PR-MSG-B", force=True)) == 2  # "play my messages" still works
+assert spoken[0] == ("PR-MSG-B", f"Message from {tenA['owner_name']} in College Gang: Dinner at 8")
+assert not db.unheard_messages(tB)
+server.ACTIVE_DEVICES.pop("PR-MSG-B")
 server.push_tts_to_device = real_push
-assert spoken == [("PR-MSG-B", f"Message from {tenA['owner_name']}: Dinner at 8")] and not db.pending_messages("PR-MSG-B")
-for i in range(db.MESSAGE_QUEUE_MAX + 5):
-    db.queue_message("PR-MSG-B", "x", str(i))
-assert len(db.pending_messages("PR-MSG-B")) == db.MESSAGE_QUEUE_MAX
-assert c.delete(f"/api/circle/{tA}", headers=B).status_code == 200
-assert send("Sunita", "still there?").status_code == 400              # left the circle
+assert c.put("/api/tenant/quiet", json={"start": "22:00", "end": ""}, headers=B).status_code == 400
+assert c.put("/api/tenant/quiet", json={"start": "22:00", "end": "07:00"}, headers=B).status_code == 200
+assert c.put("/api/tenant/quiet", json={"start": "25:00", "end": "07:00"}, headers=B).status_code == 422
+assert c.post("/api/blocks", json={"tenant_id": tid_of(C)}, headers=B).status_code == 404  # not in a shared circle
+assert c.post("/api/blocks", json={"tenant_id": tA}, headers=B).status_code == 200
+assert send("Sunita", "still there?").status_code == 400               # blocked
+c.delete(f"/api/blocks/{tA}", headers=B)
+assert c.put(f"/api/circles/{cid}/members/{tB}", json={"role": "admin"}, headers=A).status_code == 200
+c.delete(f"/api/circles/{cid}/me", headers=A)                          # owner leaves: B takes over
+assert c.get("/api/circles", headers=B).json()["circles"][0]["my_role"] == "owner"
+assert c.delete(f"/api/circles/{cid}", headers=B).status_code == 200
+assert send("Sunita", "gone?").status_code == 400
+for i in range(db.MESSAGE_INBOX_MAX + 5):
+    db.add_message(tB, "x", str(i))
+assert len(db.inbox(tB, 1000)) == db.MESSAGE_INBOX_MAX
+
+# Memory suggestions wait for approval; edit; search past conversations
+sid = db.add_memory(boss_tid, "Likes cricket", approved=False)["id"]
+assert "cricket" not in server._system_prompt(boss)
+assert c.put(f"/api/memories/{sid}", json={"approved": True, "text": "Loves cricket"}, headers=BOSS).status_code == 200
+assert "Loves cricket" in server._system_prompt(boss)
+assert c.put(f"/api/memories/{sid}", json={"approved": True}, headers=A).status_code == 404
+assert db.add_memory(boss_tid, "loves CRICKET") is None                 # no duplicates
+db.add_conversation(boss_tid, "PR-TOOLS", "My doctor appointment is on Friday", "Noted.", "chat")
+assert "Friday" in tool("search_conversations", {"words": "doctor"})
+st.pop("pending_memory", None)
+assert tool("offer_memory", {"fact": "Daughter is called Riya"}).startswith("Should I remember that daughter")
+assert st["pending_memory"] == "Daughter is called Riya"
+llm.stream_reply = lambda cfg, system, turns, tools=None: iter(["Wife's name is Meena\n", "NONE"])
+db.add_conversation(boss_tid, "PR-TOOLS", "My wife Meena loves gardening", "Nice.", "chat")
+assert server.scan_facts_sync({"tenant_id": boss_tid, "facts_scanned_at": 0}) == 1
+assert any(m["text"] == "Wife's name is Meena" and not m["approved"] for m in db.list_memories(boss_tid, approved_only=False))
+assert "Good" in server.greeting_for(boss) and boss["owner_name"] in server.greeting_for(boss)
+
+# Robot history and unpair
+ev = [e["event"] for e in db.device_events("PR-ABCDEF12")]
+assert "made" in ev and "registered" in ev and "lost" in ev and "found" in ev, ev
+assert c.get("/api/devices/PR-MSG-A/events", headers=B).status_code == 404
+assert c.delete("/api/devices/PR-MSG-A2", headers=B).status_code == 404
+assert c.delete("/api/devices/PR-MSG-A2", headers=A).status_code == 200 and not db.device_owned(tA, "PR-MSG-A2")
+assert c.get("/api/admin/robots/PR-MSG-A2/events", headers=BOSS).json()["events"][0]["event"] == "unpaired"
 
 # Account: change password signs other logins out; reset link is one-use; export; delete
 assert c.post("/api/auth/register", json={"email": "short@x.in", "password": "1234"}).status_code == 400
