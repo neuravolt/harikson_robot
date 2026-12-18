@@ -21,3 +21,4 @@ build/
 .DS_Store
 eleven_platform/backend/releases/
 *.bin
+.playwright-mcp/
