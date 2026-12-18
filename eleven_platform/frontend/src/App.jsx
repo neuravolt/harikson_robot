@@ -27,7 +27,7 @@ export default function App() {
   const [toast, setToast] = useState('')
 
   const [devices, setDevices] = useState([])
-  const [pairId, setPairId] = useState('PR-927A9808')
+  const [pairId, setPairId] = useState(() => new URLSearchParams(location.search).get('pair') || '')
   const [pairName, setPairName] = useState('Eleven Robot')
   const [pairCode, setPairCode] = useState('')
   const [sayText, setSayText] = useState('')

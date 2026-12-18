@@ -64,12 +64,26 @@ the next day. Time comes from SNTP (no RTC): after a power cut the robot needs W
 before it can ring; alarms more than 10 min late are skipped. Factory reset clears them.
 
 ## BOOT-button factory reset
-Hold BOOT 8 s while running: token deleted, volume 70, 1 s beep, re-registers with
-`reset: true` (server removes owner, their alarms/routines/mesh nodes). Kept: factory secret,
-Wi-Fi (`secrets.h`). Holding BOOT at power-on enters flash mode instead.
+Hold BOOT 8 s while running: token, alarms and Wi-Fi deleted, volume 70, 1 s beep, Wi-Fi
+setup opens; once on Wi-Fi it re-registers with `reset: true` (server removes owner, their
+alarms/routines/mesh nodes). Kept: factory secret. Holding BOOT at power-on enters flash mode
+instead.
+
+## Wi-Fi setup
+With no Wi-Fi saved (new robot, or after factory reset) the robot opens an open Wi-Fi
+network `Harikson-XXXX` (last 4 of its ID) and beeps. Join it from a phone: the setup page
+opens by itself (or go to 192.168.4.1). Pick the network, type the password, Save: the robot
+stores it in NVS and restarts. To change Wi-Fi later, hold BOOT 3 s and release (before 8 s):
+the setup network opens for 10 minutes, then the robot restarts on the old Wi-Fi.
+`secrets.h` is optional; if present its Wi-Fi is used only when nothing is saved (dev robot).
+
+## Pairing sticker
+`factory.py` saves `stickers/<ID>.svg`, a QR code for `https://harikson.neuravolt.in/?pair=<ID>`.
+Scanning it opens the portal with the robot's ID filled in; the owner types the 6-digit code
+the robot speaks. The sticker holds no secret.
 
 ## Open items
 - Compile with `USE_TLS 1` and check "Sketch uses …" is under 85% of 6 MB (5.35 MB)
 - Test OTA + rollback on the real robot (release a build that cannot log in; it must roll back)
 - Opus audio, wake-word accuracy test, echo test
-- Wi-Fi setup (BLE / captive portal) instead of hard-coded SSID/password
+- Test the Wi-Fi setup page on the robot (Android and iPhone)

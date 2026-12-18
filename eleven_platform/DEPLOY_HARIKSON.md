@@ -25,7 +25,8 @@ ELEVEN_ALLOW_TEST_TOKEN=1 python3 -m uvicorn server:app --host 0.0.0.0 --port 87
 cd eleven_platform/backend
 python3 factory.py PR-927A9808   # ID from the robot's Serial "[ID] PR-..."
 ```
-Prints the robot's factory secret once; flash it into that robot. The robot
+Prints the robot's factory secret once; flash it into that robot. Also saves
+`stickers/<ID>.svg`, the pairing QR for the box (no secret in it). The robot
 calls `POST /v1/register` with `{device_id, factory_secret}` to get its own
 `device_token`, then logs in with it. Until someone pairs it, the robot says a
 6-digit code; the owner enters ID + code in the portal (code valid 10 min, 5 tries).

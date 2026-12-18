@@ -12,7 +12,6 @@
       smooth noise gate, tanhf soft limiter, startup beep test, Serial controls
     - Offline "Hello" wake word (ESP_SR MultiNet7) -> bina button ke wake +
       audio stream
-    - 300 ms pre-roll (wake ke waqt ka audio bhi jaata hai)
     - Simple VAD: chup hone pe speech_end
     - speak_start / binary audio / speak_end -> speaker pe play (80 ms jitter
   buffer)
@@ -28,6 +27,7 @@
   (Alarms: server list NVS mein, offline ho to robot khud beep; BOOT press = band)
   (OTA: server "ota" -> download, SHA-256 check, 5 min mein confirm warna rollback)
   (/v1/register + NVS token ab hai: Serial "F<factory secret>")
+  (Wi-Fi: NVS, setup page "Harikson-XXXX"; BOOT 3 s = Wi-Fi badlo)
 
   Libraries (Arduino Library Manager se install karo):
     - "ArduinoJson" by Benoit Blanchon (v7)
@@ -79,9 +79,18 @@
 #include <time.h>
 
 // ===================== Wi-Fi =====================
-// WIFI_SSID / WIFI_PASS: secrets.h (git mein nahi jaata). Pehli baar:
-// secrets.example.h ko secrets.h naam se copy karo aur apna Wi-Fi bharo.
+// Wi-Fi NVS mein ("wssid"/"wpass"), robot ke setup page se bharta hai:
+// phone se "Harikson-XXXX" Wi-Fi join karo -> page khulta hai -> Wi-Fi chuno.
+// secrets.h (optional, git mein nahi) sirf dev robot ka fallback hai.
+#if __has_include("secrets.h")
 #include "secrets.h"
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#define WIFI_PASS ""
+#endif
+#include <DNSServer.h>
+#include <WebServer.h>
 
 // ===================== Server =====================
 // USE_TLS 0 = local test (laptop pe test_server.py / uvicorn, Mac ka IP)
@@ -163,7 +172,6 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 #define RATE 16000
 #define FRAME_SAMPLES 320               // 20 ms
 #define FRAME_BYTES (FRAME_SAMPLES * 2) // 640 bytes PCM16 mono
-#define PREROLL_FRAMES 15               // 300 ms
 #define JITTER_BYTES (FRAME_BYTES * 8)  // 160 ms
 #define SPK_BUF_BYTES (RATE * 2 * 4)    // 4 sec reply buffer (PSRAM)
 
@@ -533,6 +541,12 @@ String g_owner = "";
 // Login credentials (NVS namespace "harikson")
 Preferences prefs;
 String g_factorySecret = ""; // NVS "fsecret" - factory pe Serial se daala
+String g_wssid = "", g_wpass = ""; // NVS Wi-Fi
+bool g_portal = false;              // Wi-Fi setup page chal raha hai
+uint32_t g_portalUntil = 0;         // 0 = jab tak Wi-Fi save na ho
+DNSServer g_dns;
+WebServer g_web(80);
+String g_ssidOptions;
 String g_token = "";         // NVS "token" - /v1/register se mila
 uint32_t g_regRetryAt = 0;
 uint32_t g_regBackoffMs = 5000;
@@ -564,6 +578,7 @@ void alarmsSet(JsonArrayConst items, bool save);
 
 // BOOT button (GPIO 0, dabane pe LOW): 8 s daba ke rakho = factory reset
 #define RESET_BTN GPIO_NUM_0
+#define WIFI_HOLD_MS 3000 // BOOT 3 s (chhod do 8 s se pehle) = Wi-Fi setup
 #define RESET_HOLD_MS 8000
 
 // Speaker task ke saath share
@@ -581,10 +596,6 @@ volatile float g_statM1 = 0;
 volatile float g_statM2 = 0;
 volatile float g_statEnv = 0;
 volatile bool g_statGateOpen = false;
-
-// Pre-roll ring buffer
-static int16_t preroll[PREROLL_FRAMES][FRAME_SAMPLES];
-int preIdx = 0, preCount = 0;
 
 // VAD
 float noiseFloor = 80.0f;
@@ -1162,13 +1173,10 @@ void startTurn(bool isFollowup = false) {
   g_srActive = false;
 
   if (isFollowup) {
-    // Greeting/reply ke turant baad purana speaker echo micQ/preroll se saaf
-    // karo
+    // Greeting/reply ke turant baad purana speaker echo micQ se saaf karo
     Frame drop;
     while (xQueueReceive(micQ, &drop, 0) == pdTRUE) {
     }
-    preIdx = 0;
-    preCount = 0;
   } else {
     // "Hello" sunte hi turant pleasant "uh-huh" wake chime bajao
     g_chimeReq = true;
@@ -1179,8 +1187,6 @@ void startTurn(bool isFollowup = false) {
     Frame drop;
     while (xQueueReceive(micQ, &drop, 0) == pdTRUE) {
     }
-    preIdx = 0;
-    preCount = 0;
   }
 
   g_turn++;
@@ -1189,14 +1195,6 @@ void startTurn(bool isFollowup = false) {
   d["turn"] = g_turn;
   d["mode"] = isFollowup ? "follow_up" : "wake_word";
   sendJson(d);
-
-  // 300 ms pre-roll bhejo (sabse purana pehle)
-  if (!isFollowup) {
-    int start = (preIdx - preCount + PREROLL_FRAMES) % PREROLL_FRAMES;
-    for (int k = 0; k < preCount; k++) {
-      ws.sendBIN((uint8_t *)preroll[(start + k) % PREROLL_FRAMES], FRAME_BYTES);
-    }
-  }
 
   heardSpeech = false;
   speechFrames = 0;
@@ -1217,15 +1215,10 @@ void endListening(const char *why) {
   setState(ST_WAIT_REPLY);
 }
 
-// Mic frames: pre-roll mein rakho, LISTENING mein server ko bhejo + VAD
+// Mic frames: LISTENING mein server ko bhejo + VAD
 void processMic() {
   static Frame fr;
   while (xQueueReceive(micQ, &fr, 0) == pdTRUE) {
-    memcpy(preroll[preIdx], fr.s, FRAME_BYTES);
-    preIdx = (preIdx + 1) % PREROLL_FRAMES;
-    if (preCount < PREROLL_FRAMES)
-      preCount++;
-
     if (g_state != ST_LISTENING) {
       // Chup waqt noise floor seekho
       if (g_state == ST_IDLE && fr.rms < noiseFloor * VAD_FACTOR)
@@ -1395,6 +1388,12 @@ void loadCreds() {
   g_factorySecret = prefs.getString("fsecret", "");
   g_token = prefs.getString("token", "");
   g_resetPending = prefs.getBool("reset", false);
+  g_wssid = prefs.getString("wssid", "");
+  g_wpass = prefs.getString("wpass", "");
+  if (!g_wssid.length() && strcmp(WIFI_SSID, "YOUR_WIFI_NAME")) {
+    g_wssid = WIFI_SSID; // dev fallback
+    g_wpass = WIFI_PASS;
+  }
   if (!g_factorySecret.length())
     g_token = DEVICE_TOKEN; // dev robot (factory secret nahi)
   Serial.printf("[REG] factory secret: %s, token: %s\n",
@@ -1468,6 +1467,8 @@ bool registerDevice() {
 // Factory reset: token hatao, volume default, server ko reset batao.
 // Factory secret NAHI hatta (warna robot dobara register nahi kar payega).
 // Wi-Fi abhi code mein fixed hai, isliye wo reset nahi hota.
+void portalStart(uint32_t forMs);
+
 void factoryReset() {
   Serial.println("[RESET] BOOT 8 s - factory reset");
   if (g_state != ST_IDLE) {
@@ -1491,6 +1492,12 @@ void factoryReset() {
     ws.dropLink();
   }
   g_beepReq = true; // 1 s beep = reset ho gaya
+  // Naya owner apna Wi-Fi bharega (reset flag NVS mein hai, Wi-Fi milte hi
+  // server ko batayenge)
+  prefs.remove("wssid");
+  prefs.remove("wpass");
+  g_wssid = "";
+  portalStart(0);
 }
 
 // ===================== OTA =====================
@@ -1706,6 +1713,8 @@ void checkResetButton() {
     if (pressedAt && !fired && g_ringUntil) {
       g_ringUntil = 0; // chhota press = alarm band
       Serial.println("[ALARM] Band");
+    } else if (pressedAt && !fired && millis() - pressedAt >= WIFI_HOLD_MS) {
+      portalStart(10UL * 60 * 1000); // 3-8 s hold = Wi-Fi badlo (10 min)
     }
     pressedAt = 0;
     fired = false;
@@ -1843,14 +1852,14 @@ void handleSerial() {
 
 // ===================== Wi-Fi =====================
 void connectWiFi() {
-  if (!strcmp(WIFI_SSID, "YOUR_WIFI_NAME")) {
-    Serial.println("[WIFI] secrets.h mein WIFI_SSID / WIFI_PASS set karo");
+  if (!g_wssid.length()) {
+    portalStart(0);
     return;
   }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("[WIFI] Connecting");
+  WiFi.begin(g_wssid.c_str(), g_wpass.c_str());
+  Serial.printf("[WIFI] Connecting to %s", g_wssid.c_str());
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
     delay(300);
@@ -1861,9 +1870,96 @@ void connectWiFi() {
     Serial.printf("[WIFI] OK, IP=%s RSSI=%d\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
-    Serial.println("[WIFI] Fail - check SSID/password");
+    Serial.println("[WIFI] Fail - router band? BOOT 3 s = Wi-Fi badlo");
   }
   WiFi.setAutoReconnect(true);
+}
+
+String htmlEsc(const String &in) {
+  String o;
+  for (char c : in) {
+    if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '&') o += "&amp;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+void portalPage() {
+  g_web.send(200, "text/html",
+             "<!doctype html><meta name=viewport content='width=device-width'>"
+             "<title>Harikson Wi-Fi</title><body style='font-family:sans-serif;"
+             "max-width:360px;margin:24px auto;padding:0 12px'>"
+             "<h2>Harikson Wi-Fi setup</h2><p>Robot " + String(deviceId) +
+             "</p><form method=post action=/save>"
+             "<p>Wi-Fi name<br><input name=s list=n maxlength=32 required "
+             "style='width:100%'><datalist id=n>" + g_ssidOptions +
+             "</datalist></p><p>Password<br><input name=p type=password "
+             "maxlength=64 style='width:100%'></p>"
+             "<button style='width:100%;padding:10px'>Save</button></form>");
+}
+
+void portalSave() {
+  String ss = g_web.arg("s"), pw = g_web.arg("p");
+  if (!ss.length() || ss.length() > 32 || pw.length() > 64 ||
+      (pw.length() && pw.length() < 8)) {
+    g_web.send(400, "text/plain", "Wi-Fi name 1-32, password 8-64 (or empty)");
+    return;
+  }
+  prefs.putString("wssid", ss);
+  prefs.putString("wpass", pw);
+  g_web.send(200, "text/html",
+             "<meta name=viewport content='width=device-width'><body "
+             "style='font-family:sans-serif;margin:24px'><h3>Saved.</h3>"
+             "<p>The robot restarts and joins " + htmlEsc(ss) +
+             ". Then open harikson.neuravolt.in to pair it.</p>");
+  Serial.printf("[WIFI] Saved %s - restart\n", ss.c_str());
+  delay(1500);
+  ESP.restart();
+}
+
+// forMs 0 = jab tak Wi-Fi save na ho. Phone se "Harikson-XXXX" join karo,
+// page khud khulta hai (ya 192.168.4.1).
+void portalStart(uint32_t forMs) {
+  if (g_portal)
+    return;
+  g_portal = true;
+  g_portalUntil = forMs ? (millis() + forMs) | 1 : 0;
+  if (wsConnected)
+    ws.dropLink();
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA); // STA sirf scan ke liye, connect nahi karta
+  int n = WiFi.scanNetworks();
+  g_ssidOptions = "";
+  for (int i = 0; i < n && i < 20; i++)
+    g_ssidOptions += "<option value=\"" + htmlEsc(WiFi.SSID(i)) + "\">";
+  WiFi.scanDelete();
+  char ap[20];
+  snprintf(ap, sizeof(ap), "Harikson-%s", deviceId + strlen(deviceId) - 4);
+  WiFi.softAP(ap); // khula AP, sirf setup ke waqt
+  g_dns.start(53, "*", WiFi.softAPIP());
+  g_web.on("/save", HTTP_POST, portalSave);
+  g_web.onNotFound(portalPage); // har URL = setup page (captive portal)
+  g_web.begin();
+  g_beepReq = true;
+  Serial.printf("[WIFI] Setup mode: phone se \"%s\" join karo -> %s\n", ap,
+                WiFi.softAPIP().toString().c_str());
+}
+
+// true = setup mode chal raha hai, baaki loop mat chalao
+bool portalLoop() {
+  if (!g_portal)
+    return false;
+  g_dns.processNextRequest();
+  g_web.handleClient();
+  if (g_portalUntil && (int32_t)(millis() - g_portalUntil) >= 0) {
+    Serial.println("[WIFI] Setup time khatam - purane Wi-Fi pe restart");
+    ESP.restart();
+  }
+  return true;
 }
 
 // ===================== Setup / Loop =====================
@@ -1922,8 +2018,12 @@ void setup() {
 
 void loop() {
   checkResetButton();
-  otaLoop();
   alarmLoop();
+  if (portalLoop()) {
+    handleSerial();
+    return;
+  }
+  otaLoop();
   // Factory secret hai par token nahi: pehle /v1/register (retry 5s..5min)
   if (!g_token.length() && g_factorySecret.length() &&
       WiFi.status() == WL_CONNECTED &&
