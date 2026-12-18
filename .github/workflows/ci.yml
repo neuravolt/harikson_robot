@@ -41,11 +41,6 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
           echo "187.127.148.197 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhGWXdJexmQTvWZ++1ojk3ZZGd3fq26EFqdukshO76F" > ~/.ssh/known_hosts
+          # The server checks itself after the restart (GitHub's HTTPS requests
+          # do not reach the site through the VPS firewall; SSH does)
           ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes root@187.127.148.197
-      - name: Check live site
-        run: |
-          sleep 3
-          curl -fsS -o /dev/null -w "portal %{http_code}\n" https://harikson.neuravolt.in/
-          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" \
-            -d '{"device_id":"PR-CI","factory_secret":"x"}' https://harikson.neuravolt.in/v1/register)
-          echo "register (expect 401): $code"; [ "$code" = 401 ]
