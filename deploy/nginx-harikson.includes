@@ -1,0 +1,41 @@
+# /etc/nginx/fastpanel2-sites/fastuser/harikson.neuravolt.in.includes
+# Panel-safe: FastPanel keeps this file when it rewrites the site config.
+# The app runs on 127.0.0.1:8765; the repo folder itself is never served.
+
+# Code, data and git folder: never from the web
+location ^~ /eleven_platform/ { return 404; }
+location ^~ /firmware/ { return 404; }
+location ^~ /deploy/ { return 404; }
+location ^~ /babytalk_inmp441/ { return 404; }
+location ~ /\. { return 404; }
+
+# Robot WebSocket, registration, firmware downloads
+location ^~ /v1/ {
+    proxy_pass http://127.0.0.1:8765;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    client_max_body_size 1m;
+}
+
+# Portal API and built files
+location ^~ /api/ {
+    proxy_pass http://127.0.0.1:8765;
+    include /etc/nginx/proxy_params;
+}
+location ^~ /assets/ {
+    proxy_pass http://127.0.0.1:8765;
+    include /etc/nginx/proxy_params;
+}
+location = / { proxy_pass http://127.0.0.1:8765; include /etc/nginx/proxy_params; }
+location = /manifest.json { proxy_pass http://127.0.0.1:8765; include /etc/nginx/proxy_params; }
+location = /sw.js { proxy_pass http://127.0.0.1:8765; include /etc/nginx/proxy_params; }
+location = /icon-192.png { proxy_pass http://127.0.0.1:8765; include /etc/nginx/proxy_params; }
+location = /icon-512.png { proxy_pass http://127.0.0.1:8765; include /etc/nginx/proxy_params; }
+location = /apple-touch-icon.png { proxy_pass http://127.0.0.1:8765; include /etc/nginx/proxy_params; }
