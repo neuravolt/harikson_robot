@@ -19,3 +19,5 @@ __pycache__/
 *.pyc
 build/
 .DS_Store
+eleven_platform/backend/releases/
+*.bin

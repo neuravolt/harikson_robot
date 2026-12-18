@@ -136,6 +136,29 @@ assert any(d["device_id"] == "PR-2" for d in c.get("/api/devices", headers=A).js
 assert c.post("/api/devices/PR-2/lost", json={"lost": False}, headers=A).status_code == 200
 assert db.ensure_dev_device("PR-2", new)["tenant_id"]  # found: same token works again
 
+# OTA: versions compare as numbers; offer only when newer; download needs the robot's token
+import hashlib  # noqa: E402
+assert db.version_key("0.10.0") > db.version_key("0.9.9") and db.version_key("x") == ()
+db.RELEASES_DIR = os.path.join(os.path.dirname(os.environ["ELEVEN_DB_PATH"]), "releases")
+os.makedirs(db.RELEASES_DIR, exist_ok=True)
+image = b"\xe9" + os.urandom(5000)
+open(os.path.join(db.RELEASES_DIR, "0.10.0.bin"), "wb").write(image)
+db.add_release("0.10.0", hashlib.sha256(image).hexdigest(), len(image))
+db.add_release("0.9.0", "x" * 64, 1)
+assert server.ota_offer("0.10.0") is None
+offer = server.ota_offer("0.9.9")
+assert offer["version"] == "0.10.0" and offer["size"] == len(image)
+with c.websocket_connect("/v1/device") as ws:
+    ws.send_text(json.dumps({"type": "hello", "device_id": "PR-2", "token": new, "fw": "0.1.0"}))
+    assert json.loads(ws.receive_text())["type"] == "welcome"
+    assert json.loads(ws.receive_text()) == offer
+get = lambda tok, dev="PR-2", v="0.10.0": c.get(f"/v1/firmware/{v}", headers={"X-Device-Id": dev, "Authorization": f"Bearer {tok}"})  # noqa: E731
+assert get("wrong").status_code == 401
+assert get(new, dev="PR-1").status_code == 401  # someone else's token
+assert get(new, v="0.9.0").status_code == 404  # only the latest is served
+r = get(new)
+assert r.status_code == 200 and hashlib.sha256(r.content).hexdigest() == offer["sha256"]
+
 # Indexes exist
 with db.get_conn() as conn:
     assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0] == 8

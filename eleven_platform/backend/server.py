@@ -701,6 +701,28 @@ async def robot_register(body: RegisterBody):
     return {"device_token": tok}
 
 
+def ota_offer(fw: str) -> dict | None:
+    """Update message for a robot running `fw`, or None if it is up to date."""
+    rel = db.latest_release()
+    if not rel or db.version_key(rel["version"]) <= db.version_key(fw):
+        return None
+    return {"type": "ota", "version": rel["version"], "size": rel["size"], "sha256": rel["sha256"],
+            "path": f"/v1/firmware/{rel['version']}"}
+
+
+@app.get("/v1/firmware/{version}")
+def robot_firmware(version: str, x_device_id: str = Header(""), authorization: str = Header("")):
+    """Firmware download for robots (their own token, same as the WebSocket login)."""
+    tok = authorization.removeprefix("Bearer ").strip()
+    if not db.ensure_dev_device(x_device_id, tok):
+        raise HTTPException(status_code=401, detail="Robot login required")
+    rel = db.latest_release()
+    if not rel or rel["version"] != version:
+        raise HTTPException(status_code=404, detail="No such release")
+    log.info("OTA download %s by %s", version, x_device_id)
+    return FileResponse(os.path.join(db.RELEASES_DIR, f"{version}.bin"), media_type="application/octet-stream")
+
+
 @app.post("/api/devices/pair")
 async def api_pair_device(body: PairBody, ten: dict = Depends(get_current_tenant)):
     did = body.device_id.strip()
@@ -1111,6 +1133,10 @@ async def device_ws(ws: WebSocket):
                 db.update_device_telemetry(did, online=True, fw=str(m.get("fw") or "0.1.0"))
                 ten = db.get_tenant_by_id(dev["tenant_id"]) or {"owner_name": "Prabhu"}
                 await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"]}))
+                offer = ota_offer(str(m.get("fw") or "0.1.0"))
+                if offer:
+                    log.info("offering OTA %s to %s (has %s)", offer["version"], did, m.get("fw"))
+                    await ws.send_text(json.dumps(offer))
 
             elif t == "status" and state["device_id"]:
                 db.update_device_telemetry(state["device_id"], True, rssi=int(m.get("rssi", 0)), heap=int(m.get("heap", 0)), uptime=int(m.get("uptime", 0)))

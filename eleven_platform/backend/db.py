@@ -76,6 +76,13 @@ def init_db() -> None:
 
             -- Factory list of real robots. The factory secret is flashed into the
             -- robot; /v1/register trades it for the robot's own login token.
+            CREATE TABLE IF NOT EXISTS firmware_releases (
+                version TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS device_inventory (
                 device_id TEXT PRIMARY KEY,
                 factory_secret_hash TEXT NOT NULL,
@@ -305,6 +312,32 @@ def pair_device(tenant_id: str, device_id: str, name: str, pair_code: str) -> di
                 (device_id, tenant_id, name),
             )
         return dict(conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone())
+
+
+RELEASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "releases")
+
+
+def version_key(v: str) -> tuple:
+    """'0.10.2' -> (0, 10, 2) so versions compare as numbers, not text."""
+    try:
+        return tuple(int(x) for x in v.strip().lstrip("v").split("."))
+    except ValueError:
+        return ()
+
+
+def add_release(version: str, sha256: str, size: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO firmware_releases (version, sha256, size, created_at) VALUES (?, ?, ?, ?)",
+            (version, sha256, size, int(time.time())),
+        )
+
+
+def latest_release() -> dict | None:
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM firmware_releases")]
+    rows = [r for r in rows if version_key(r["version"])]
+    return max(rows, key=lambda r: version_key(r["version"]), default=None)
 
 
 def set_lost(tenant_id: str, device_id: str, lost: bool) -> bool:

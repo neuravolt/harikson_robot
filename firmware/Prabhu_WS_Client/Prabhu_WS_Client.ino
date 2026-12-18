@@ -24,7 +24,8 @@
   Abhi NAHI hai (agle phase):
     - Opus codec  (abhi raw PCM 16-bit 16 kHz mono, 640 bytes = 20 ms per binary
   frame)
-    - Echo cancel / beamforming, OTA, RTC alarms
+    - Echo cancel / beamforming, RTC alarms
+  (OTA: server "ota" -> download, SHA-256 check, 5 min mein confirm warna rollback)
   (/v1/register + NVS token ab hai: Serial "F<factory secret>")
 
   Libraries (Arduino Library Manager se install karo):
@@ -66,6 +67,9 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <Update.h>
+#include "esp_ota_ops.h"
+#include "mbedtls/sha256.h"
 #if USE_TLS
 #include <WiFiClientSecure.h>
 #endif
@@ -535,6 +539,13 @@ bool g_welcomed = false; // is connection pe server ne token maana?
 int g_authFails = 0;
 bool g_resetPending = false; // NVS "reset" - factory reset server ko batana hai
 void forgetToken();
+
+// OTA: server "ota" bhejta hai, robot idle hone par download karta hai
+bool g_otaPending = false;
+String g_otaVersion, g_otaPath, g_otaSha;
+size_t g_otaSize = 0;
+bool g_pendingVerify = false; // naya firmware, server se confirm baaki
+void otaConfirm();
 
 // BOOT button (GPIO 0, dabane pe LOW): 8 s daba ke rakho = factory reset
 #define RESET_BTN GPIO_NUM_0
@@ -1244,16 +1255,28 @@ void handleText(uint8_t *payload, size_t len) {
   int turn = doc["turn"] | -1;
   Serial.printf("[RX] %.*s\n", (int)len, (const char *)payload);
 
-  if (!strcmp(type, "pair_required")) {
+  if (!strcmp(type, "ota")) {
+    g_otaVersion = (const char *)(doc["version"] | "");
+    g_otaPath = (const char *)(doc["path"] | "");
+    g_otaSha = (const char *)(doc["sha256"] | "");
+    g_otaSize = doc["size"] | 0;
+    g_otaPending = g_otaVersion.length() && g_otaPath.startsWith("/v1/") &&
+                   g_otaSha.length() == 64 && g_otaSize > 0;
+    Serial.printf("[OTA] Naya firmware %s (%u bytes) - idle hone par\n",
+                  g_otaVersion.c_str(), (unsigned)g_otaSize);
+
+  } else if (!strcmp(type, "pair_required")) {
     // Token sahi hai, bas owner nahi hai. Server code bolta bhi hai.
     g_welcomed = true;
     g_authFails = 0;
+    otaConfirm();
     Serial.printf("[PAIR] App mein ye code daalo: %s (ID %s)\n",
                   (const char *)(doc["pair_code"] | ""), deviceId);
 
   } else if (!strcmp(type, "welcome")) {
     g_welcomed = true;
     g_authFails = 0;
+    otaConfirm();
     g_owner = (const char *)(doc["owner"] | "");
     g_volume = constrain((int)(doc["volume"] | g_volume), 0, 100);
     Serial.printf("[LOGIN] OK. Owner=%s volume=%d%%\n", g_owner.c_str(),
@@ -1449,6 +1472,122 @@ void factoryReset() {
   g_beepReq = true; // 1 s beep = reset ho gaya
 }
 
+// ===================== OTA =====================
+// Rollback: core ko bolo naya firmware khud confirm karenge (server welcome ke
+// baad). 5 min mein server nahi mila to purane firmware pe wapas.
+extern "C" bool verifyRollbackLater() { return true; }
+#define OTA_CONFIRM_MS (5UL * 60 * 1000)
+
+void otaCheckBoot() {
+  esp_ota_img_states_t st;
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  g_pendingVerify = esp_ota_get_state_partition(run, &st) == ESP_OK &&
+                    st == ESP_OTA_IMG_PENDING_VERIFY;
+  Serial.printf("[OTA] Running %s, fw %s%s\n", run->label, FW_VERSION,
+                g_pendingVerify ? " (naya - server confirm ka wait)" : "");
+}
+
+void otaConfirm() {
+  if (!g_pendingVerify)
+    return;
+  esp_ota_mark_app_valid_cancel_rollback();
+  g_pendingVerify = false;
+  Serial.println("[OTA] Naya firmware confirm - rollback cancel");
+}
+
+void otaWatchdog() {
+  if (g_pendingVerify && millis() > OTA_CONFIRM_MS) {
+    Serial.println("[OTA] Server nahi mila - purane firmware pe rollback");
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
+// GET <path> with robot token, stream into the other app slot, check SHA-256
+bool doOta() {
+#if USE_TLS
+  WiFiClientSecure net;
+  net.setCACert(ROOT_CA);
+#else
+  WiFiClient net;
+#endif
+  if (!net.connect(SERVER_HOST, SERVER_PORT)) {
+    Serial.println("[OTA] Server se connect nahi hua");
+    return false;
+  }
+  net.printf("GET %s HTTP/1.1\r\nHost: %s:%u\r\nX-Device-Id: %s\r\n"
+             "Authorization: Bearer %s\r\nConnection: close\r\n\r\n",
+             g_otaPath.c_str(), SERVER_HOST, (unsigned)SERVER_PORT, deviceId,
+             g_token.c_str());
+  net.setTimeout(10000);
+  String status = net.readStringUntil('\n');
+  if (status.indexOf(" 200") < 0 || !net.find("\r\n\r\n")) {
+    status.trim();
+    Serial.printf("[OTA] Download fail: %s\n", status.c_str());
+    return false;
+  }
+  if (!Update.begin(g_otaSize)) {
+    Serial.printf("[OTA] Update.begin fail: %s\n", Update.errorString());
+    return false;
+  }
+  mbedtls_sha256_context sha;
+  mbedtls_sha256_init(&sha);
+  mbedtls_sha256_starts(&sha, 0);
+  static uint8_t buf[4096];
+  size_t got = 0;
+  uint32_t lastData = millis(), lastPrint = 0;
+  while (got < g_otaSize && millis() - lastData < 15000) {
+    int n = net.read(buf, min(sizeof(buf), g_otaSize - got));
+    if (n <= 0) {
+      if (!net.connected() && !net.available())
+        break;
+      delay(5);
+      continue;
+    }
+    lastData = millis();
+    if (Update.write(buf, n) != (size_t)n)
+      break;
+    mbedtls_sha256_update(&sha, buf, n);
+    got += n;
+    if (millis() - lastPrint > 2000) {
+      lastPrint = millis();
+      Serial.printf("[OTA] %u%%\n", (unsigned)(got * 100 / g_otaSize));
+    }
+  }
+  net.stop();
+  uint8_t digest[32];
+  mbedtls_sha256_finish(&sha, digest);
+  mbedtls_sha256_free(&sha);
+  char hex[65];
+  for (int i = 0; i < 32; i++)
+    sprintf(hex + i * 2, "%02x", digest[i]);
+  if (got != g_otaSize || !g_otaSha.equalsIgnoreCase(hex)) {
+    Serial.printf("[OTA] Galat download (%u/%u bytes, sha %s) - cancel\n",
+                  (unsigned)got, (unsigned)g_otaSize,
+                  got == g_otaSize ? "mismatch" : "-");
+    Update.abort();
+    return false;
+  }
+  if (!Update.end()) {
+    Serial.printf("[OTA] Update.end fail: %s\n", Update.errorString());
+    return false;
+  }
+  Serial.printf("[OTA] %s install - restart\n", g_otaVersion.c_str());
+  return true;
+}
+
+void otaLoop() {
+  otaWatchdog();
+  if (!g_otaPending || g_state != ST_IDLE || !g_token.length())
+    return;
+  g_otaPending = false;
+  ws.dropLink(); // download ke dauran mic/speaker ka kaam nahi
+  if (doOta()) {
+    delay(200);
+    ESP.restart();
+  }
+  // fail: WebSocket khud reconnect karega, server agli baar phir offer karega
+}
+
 void checkResetButton() {
   static uint32_t pressedAt = 0;
   static bool fired = false;
@@ -1632,6 +1771,7 @@ void setup() {
            mac[4], mac[5]);
   Serial.printf("[ID] %s\n", deviceId);
   loadCreds();
+  otaCheckBoot();
   pinMode(RESET_BTN, INPUT_PULLUP);
 
   micQ = xQueueCreate(25, sizeof(Frame)); // 500 ms
@@ -1673,6 +1813,7 @@ void setup() {
 
 void loop() {
   checkResetButton();
+  otaLoop();
   // Factory secret hai par token nahi: pehle /v1/register (retry 5s..5min)
   if (!g_token.length() && g_factorySecret.length() &&
       WiFi.status() == WL_CONNECTED &&

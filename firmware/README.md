@@ -50,6 +50,12 @@ No factory secret = dev robot, logs in with `test-token` (local server only).
 ## Serial commands
 `h` help, `F<secret>` save factory secret, plus the existing mic-meter and motor-test keys (see `h`).
 
+## OTA updates
+Server sends `ota` after login if a newer release exists. The robot downloads it when idle
+(`/v1/firmware/<version>`, robot token), checks SHA-256, installs into the other app slot and
+restarts. The new firmware must reach the server (welcome or pairing code) within 5 minutes,
+or the bootloader rolls back. Publishing: see `eleven_platform/DEPLOY_HARIKSON.md`.
+
 ## BOOT-button factory reset
 Hold BOOT 8 s while running: token deleted, volume 70, 1 s beep, re-registers with
 `reset: true` (server removes owner, their alarms/routines/mesh nodes). Kept: factory secret,
@@ -57,5 +63,6 @@ Wi-Fi (still hard-coded). Holding BOOT at power-on enters flash mode instead.
 
 ## Open items
 - Compile with `USE_TLS 1` and check "Sketch uses …" is under 85% of 6 MB (5.35 MB)
-- Opus audio, OTA with rollback, wake-word accuracy test, echo test
+- Test OTA + rollback on the real robot (release a build that cannot log in; it must roll back)
+- Opus audio, wake-word accuracy test, echo test
 - Wi-Fi setup (BLE / captive portal) instead of hard-coded SSID/password
