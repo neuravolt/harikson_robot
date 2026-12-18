@@ -395,4 +395,43 @@ assert len(db.pending_messages("PR-MSG-B")) == db.MESSAGE_QUEUE_MAX
 assert c.delete(f"/api/circle/{tA}", headers=B).status_code == 200
 assert send("Sunita", "still there?").status_code == 400              # left the circle
 
+# Account: change password signs other logins out; reset link is one-use; export; delete
+assert c.post("/api/auth/register", json={"email": "short@x.in", "password": "1234"}).status_code == 400
+D = auth("del@x.in")
+dt = tid_of(D)
+assert c.put("/api/tenant/password", json={"current": "wrong", "new": "newpass-123"}, headers=D).status_code == 400
+assert c.put("/api/tenant/password", json={"current": "pw-123456", "new": "short"}, headers=D).status_code == 422
+r = c.put("/api/tenant/password", json={"current": "pw-123456", "new": "newpass-123"}, headers=D)
+assert r.status_code == 200
+assert c.get("/api/memories", headers=D).status_code == 401                 # old login is out
+D = {"Authorization": "Bearer " + r.json()["token"]}
+assert c.get("/api/memories", headers=D).status_code == 200
+sent = []
+server.send_email = lambda to, subj, body: sent.append((to, body)) or True
+assert c.post("/api/auth/forgot", json={"email": "nobody@x.in"}).json()["ok"]  # same answer: no account leak
+assert c.post("/api/auth/forgot", json={"email": "del@x.in"}).status_code == 200
+import time as _t  # noqa: E402
+_t.sleep(0.2)
+assert len(sent) == 1 and sent[0][0] == "del@x.in"
+token = sent[0][1].split("?reset=")[1].split()[0]
+c.post("/api/auth/forgot", json={"email": "del@x.in"}); _t.sleep(0.2)
+assert len(sent) == 1                                                     # one per minute
+assert c.post("/api/auth/reset", json={"token": "x" * 30, "new": "another-123"}).status_code == 400
+assert c.post("/api/auth/reset", json={"token": token, "new": "another-123"}).status_code == 200
+assert c.post("/api/auth/reset", json={"token": token, "new": "again-12345"}).status_code == 400  # one use
+assert c.get("/api/memories", headers=D).status_code == 401                 # reset signs out too
+assert c.post("/api/auth/login", json={"email": "del@x.in", "password": "another-123"}).status_code == 200
+D = {"Authorization": "Bearer " + c.post("/api/auth/login", json={"email": "del@x.in", "password": "another-123"}).json()["token"]}
+c.post("/api/memories", json={"text": "secret fact"}, headers=D)
+with db.get_conn() as conn:
+    conn.execute("INSERT INTO devices (device_id, tenant_id, name, device_token) VALUES ('PR-DEL', ?, 'R', ?)", (dt, "y" * 40))
+ex = c.get("/api/tenant/export", headers=D).json()
+assert ex["account"]["email"] == "del@x.in" and ex["memories"][0]["text"] == "secret fact" and ex["robots"][0]["device_id"] == "PR-DEL"
+dump = json.dumps(ex)
+assert "password" not in dump and "y" * 40 not in dump
+assert c.request("DELETE", "/api/tenant", json={"password": "wrong"}, headers=D).status_code == 400
+assert c.request("DELETE", "/api/tenant", json={"password": "another-123"}, headers=D).status_code == 200
+assert db.get_tenant_by_id(dt) is None and db.list_memories(dt) == [] and not db.list_devices(dt)
+assert c.post("/api/auth/login", json={"email": "del@x.in", "password": "another-123"}).status_code == 401
+
 print("all security checks passed")

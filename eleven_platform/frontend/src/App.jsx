@@ -42,7 +42,10 @@ export default function App() {
   async function circleAction(path, method) {
     try { setCircle(await req(path, { method })) } catch (e) { notify(e.message) }
   }
-  const [authMode, setAuthMode] = useState('login')
+  const [authMode, setAuthMode] = useState(() => new URLSearchParams(location.search).get('reset') ? 'reset' : 'login')
+  const [resetToken] = useState(() => new URLSearchParams(location.search).get('reset') || '')
+  const [authNote, setAuthNote] = useState('')
+  const [pw, setPw] = useState({ current: '', new: '' })
   const [authForm, setAuthForm] = useState({ email: '', password: '', owner_name: 'Ajay', home_city: 'Delhi' })
   const [err, setErr] = useState('')
   const [toast, setToast] = useState('')
@@ -83,6 +86,9 @@ export default function App() {
       },
     })
     const data = await res.json().catch(() => ({}))
+    if (res.status === 401 && token && !path.startsWith('/api/auth/')) {
+      localStorage.removeItem('eleven_jwt'); setToken('')
+    }
     if (!res.ok) throw new Error(data.detail || 'Request failed')
     return data
   }
@@ -145,6 +151,15 @@ export default function App() {
     e.preventDefault()
     setErr('')
     try {
+      if (authMode === 'forgot') {
+        const r = await req('/api/auth/forgot', { method: 'POST', body: JSON.stringify({ email: authForm.email }) })
+        setAuthNote(r.detail); setAuthMode('login'); return
+      }
+      if (authMode === 'reset') {
+        await req('/api/auth/reset', { method: 'POST', body: JSON.stringify({ token: resetToken, new: authForm.password }) })
+        history.replaceState(null, '', '/')
+        setAuthNote('Password changed. Sign in with the new one.'); setAuthMode('login'); return
+      }
       const path = authMode === 'login' ? '/api/auth/login' : '/api/auth/register'
       const data = await req(path, { method: 'POST', body: JSON.stringify(authForm) })
       localStorage.setItem('eleven_jwt', data.token)
@@ -183,10 +198,14 @@ export default function App() {
               <div className="muted">harikson.neuravolt.in · AI Robot &amp; Smart Home</div>
             </div>
           </div>
-          <label>Email</label>
-          <input type="email" required value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} placeholder="ajay@example.com" />
-          <label>Password</label>
-          <input type="password" required value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} placeholder="••••••••" />
+          {authMode !== 'reset' && (<>
+            <label>Email</label>
+            <input type="email" required value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} placeholder="ajay@example.com" />
+          </>)}
+          {authMode !== 'forgot' && (<>
+            <label>{authMode === 'reset' ? 'New Password (8+ characters)' : 'Password'}</label>
+            <input type="password" required minLength={authMode === 'login' ? undefined : 8} value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} placeholder="••••••••" />
+          </>)}
           {authMode === 'register' && (
             <>
               <label>Your Name</label>
@@ -196,12 +215,18 @@ export default function App() {
             </>
           )}
           {err && <div style={{ color: 'var(--rose)', fontSize: 13, marginTop: 10 }}>{err}</div>}
+          {authNote && <div className="muted" style={{ marginTop: 10 }}>{authNote}</div>}
           <div className="row" style={{ marginTop: 20 }}>
-            <button type="submit" className="btn" style={{ flex: 1 }}>{authMode === 'login' ? 'Sign In' : 'Create Account'}</button>
-            <button type="button" className="btn ghost" onClick={() => setAuthMode(authMode === 'login' ? 'register' : 'login')}>
-              {authMode === 'login' ? 'Register' : 'Login'}
+            <button type="submit" className="btn" style={{ flex: 1 }}>
+              {{ login: 'Sign In', register: 'Create Account', forgot: 'Email Me a Reset Link', reset: 'Set New Password' }[authMode]}
+            </button>
+            <button type="button" className="btn ghost" onClick={() => { setErr(''); setAuthMode(authMode === 'login' ? 'register' : 'login') }}>
+              {authMode === 'login' ? 'Register' : 'Back to Sign In'}
             </button>
           </div>
+          {authMode === 'login' && (
+            <button type="button" className="btn ghost" style={{ marginTop: 10, width: '100%' }} onClick={() => { setErr(''); setAuthNote(''); setAuthMode('forgot') }}>Forgot password?</button>
+          )}
         </form>
       </div>
     )
@@ -588,6 +613,38 @@ export default function App() {
                 try { const r = await req('/api/messages', { method: 'POST', body: JSON.stringify(msg) }); notify(r.detail); setMsg({ ...msg, text: '' }) }
                 catch (e) { notify(e.message) }
               }}>Send</button>
+            </div>
+          </div>
+        )}
+        {tab === 'settings' && (
+          <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
+            <div className="card-title"><h3>Account</h3></div>
+            <label>Change password</label>
+            <input type="password" placeholder="Current password" value={pw.current} onChange={e => setPw({ ...pw, current: e.target.value })} />
+            <input type="password" style={{ marginTop: 8 }} placeholder="New password (8+ characters)" value={pw.new} onChange={e => setPw({ ...pw, new: e.target.value })} />
+            <button className="btn" style={{ marginTop: 10 }} disabled={!pw.current || pw.new.length < 8} onClick={async () => {
+              try {
+                const r = await req('/api/tenant/password', { method: 'PUT', body: JSON.stringify(pw) })
+                localStorage.setItem('eleven_jwt', r.token); setToken(r.token); setPw({ current: '', new: '' })
+                notify('Password changed. Other devices are signed out.')
+              } catch (e) { notify(e.message) }
+            }}>Change Password</button>
+            <label style={{ marginTop: 18 }}>Your data</label>
+            <div className="row">
+              <button className="btn ghost" onClick={async () => {
+                try {
+                  const data = await req('/api/tenant/export')
+                  const a = document.createElement('a')
+                  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
+                  a.download = 'harikson-my-data.json'; a.click(); URL.revokeObjectURL(a.href)
+                } catch (e) { notify(e.message) }
+              }}>Download My Data</button>
+              <button className="btn danger" onClick={async () => {
+                const p = prompt('This deletes your account, conversations, memories, alarms and lists, and unpairs your robots. It cannot be undone.\n\nType your password to delete:')
+                if (!p) return
+                try { await req('/api/tenant', { method: 'DELETE', body: JSON.stringify({ password: p }) }); logout(); notify('Account deleted') }
+                catch (e) { notify(e.message) }
+              }}>Delete Account</button>
             </div>
           </div>
         )}

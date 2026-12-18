@@ -94,7 +94,7 @@ PENDING_DEVICES: dict[str, dict] = {}  # registered robots waiting to be paired:
 
 # ===================== Auth Helpers =====================
 def make_jwt(tenant_id: str, email: str) -> str:
-    payload = {"sub": tenant_id, "email": email, "exp": int(time.time()) + 86400 * 30}
+    payload = {"sub": tenant_id, "email": email, "pv": db.password_stamp(tenant_id), "exp": int(time.time()) + 86400 * 30}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
 
@@ -107,6 +107,8 @@ def get_current_tenant(authorization: str | None = Header(default=None)) -> dict
         ten = db.get_tenant_by_id(payload["sub"])
         if not ten:
             raise HTTPException(status_code=401, detail="Tenant not found")
+        if payload.get("pv") != db.password_stamp(ten["tenant_id"]):
+            raise HTTPException(status_code=401, detail="Password changed: please sign in again")
         return ten
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
@@ -828,6 +830,10 @@ class MeshNodeBody(BaseModel):
 
 @app.post("/api/auth/register")
 def api_register(body: AuthBody):
+    if len(body.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", body.email.strip()):
+        raise HTTPException(status_code=400, detail="Enter a valid email")
     try:
         ten = db.create_tenant(body.email, body.password, body.owner_name, body.home_city)
     except Exception:
@@ -842,6 +848,93 @@ def api_login(body: AuthBody):
         log.warning("login failed for an account")
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"token": make_jwt(ten["tenant_id"], ten["email"]), "tenant": ten}
+
+
+class PasswordChangeBody(BaseModel):
+    current: str
+    new: str = Field(min_length=8, max_length=128)
+
+
+class ForgotBody(BaseModel):
+    email: str = Field(max_length=254)
+
+
+class ResetBody(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
+    new: str = Field(min_length=8, max_length=128)
+
+
+class PasswordBody(BaseModel):
+    password: str
+
+
+def send_email(to: str, subject: str, body: str) -> bool:
+    """SMTP from /etc/harikson.env (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM)."""
+    host = os.environ.get("SMTP_HOST")
+    if not host:
+        log.warning("email not sent: SMTP_HOST not set")
+        return False
+    import smtplib
+    from email.message import EmailMessage
+
+    msg = EmailMessage()
+    msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", "")
+    msg["To"], msg["Subject"] = to, subject
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=15) as smtp:
+            smtp.starttls()
+            if os.environ.get("SMTP_USER"):
+                smtp.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
+            smtp.send_message(msg)
+        return True
+    except Exception as exc:
+        log.error("email failed: %s", exc)
+        return False
+
+
+@app.put("/api/tenant/password")
+def api_change_password(body: PasswordChangeBody, ten: dict = Depends(get_current_tenant)):
+    if not db.check_password(ten["tenant_id"], body.current):
+        raise HTTPException(status_code=400, detail="Current password is wrong")
+    db.set_password(ten["tenant_id"], body.new)
+    log.info("password changed for account %s", ten["tenant_id"])
+    return {"token": make_jwt(ten["tenant_id"], ten["email"])}  # other sessions are signed out
+
+
+@app.post("/api/auth/forgot")
+async def api_forgot(body: ForgotBody):
+    r = db.new_password_reset(body.email)
+    if r:
+        t, token = r
+        link = f"{PORTAL_URL}/?reset={token}"
+        asyncio.create_task(asyncio.to_thread(
+            send_email, t["email"], "Reset your Harikson password",
+            f"Hi {t['owner_name']},\n\nOpen this link within 30 minutes to set a new password:\n{link}\n\n"
+            "If you did not ask for this, ignore this email; your password stays the same.\n"))
+    return {"ok": True, "detail": "If that email has an account, a reset link is on its way."}
+
+
+@app.post("/api/auth/reset")
+def api_reset(body: ResetBody):
+    if not db.use_password_reset(body.token, body.new):
+        raise HTTPException(status_code=400, detail="This reset link is invalid or expired. Ask for a new one.")
+    return {"ok": True}
+
+
+@app.get("/api/tenant/export")
+def api_export(ten: dict = Depends(get_current_tenant)):
+    return db.export_tenant(ten["tenant_id"])
+
+
+@app.delete("/api/tenant")
+async def api_delete_account(body: PasswordBody, ten: dict = Depends(get_current_tenant)):
+    if not db.check_password(ten["tenant_id"], body.password):
+        raise HTTPException(status_code=400, detail="Password is wrong")
+    for did in db.delete_tenant(ten["tenant_id"]):
+        await drop_robot(did)
+    log.warning("account %s deleted by its owner", ten["tenant_id"])
+    return {"ok": True}
 
 
 def is_admin(ten: dict) -> bool:

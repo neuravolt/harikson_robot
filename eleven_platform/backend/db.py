@@ -84,6 +84,14 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_robot_messages_device ON robot_messages(to_device);
 
+            CREATE TABLE IF NOT EXISTS password_resets (
+                tenant_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -829,3 +837,84 @@ def pending_messages(device_id: str) -> list[dict]:
 def delete_message(message_id: int) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM robot_messages WHERE id = ?", (message_id,))
+
+
+# ---------- Account: password, reset, delete, export ----------
+def password_stamp(tenant_id: str) -> str:
+    """Changes whenever the password does; logins carry it so old ones stop working."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT password_hash FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return hashlib.sha256(row["password_hash"].encode()).hexdigest()[:16] if row else ""
+
+
+def set_password(tenant_id: str, password: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tenants SET password_hash = ? WHERE tenant_id = ?", (_hash_password(password), tenant_id))
+        conn.execute("DELETE FROM password_resets WHERE tenant_id = ?", (tenant_id,))
+
+
+def check_password(tenant_id: str, password: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute("SELECT password_hash FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return bool(row) and verify_password(password, row["password_hash"])
+
+
+RESET_TTL = 30 * 60
+
+
+def new_password_reset(email: str) -> tuple[dict, str] | None:
+    """(tenant, token) to email, or None (unknown email, or one sent in the last minute)."""
+    now = int(time.time())
+    with get_conn() as conn:
+        row = conn.execute("SELECT tenant_id, email, owner_name FROM tenants WHERE email = ?", (email.lower().strip(),)).fetchone()
+        if not row:
+            return None
+        last = conn.execute("SELECT created_at FROM password_resets WHERE tenant_id = ?", (row["tenant_id"],)).fetchone()
+        if last and now - last["created_at"] < 60:
+            return None
+        token = secrets.token_urlsafe(32)
+        conn.execute("INSERT OR REPLACE INTO password_resets (tenant_id, token_hash, expires, created_at) VALUES (?, ?, ?, ?)",
+                     (row["tenant_id"], _sha(token), now + RESET_TTL, now))
+    return dict(row), token
+
+
+def use_password_reset(token: str, password: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute("SELECT tenant_id FROM password_resets WHERE token_hash = ? AND expires > ?",
+                           (_sha(token), int(time.time()))).fetchone()
+    if not row:
+        return False
+    set_password(row["tenant_id"], password)  # also removes the token: one use
+    return True
+
+
+def delete_tenant(tenant_id: str) -> list[str]:
+    """Delete the account and everything in it. Returns its robot IDs (to disconnect).
+    Factory robots stay in the inventory, unpaired, so they can be paired again."""
+    with get_conn() as conn:
+        dids = [r["device_id"] for r in conn.execute("SELECT device_id FROM devices WHERE tenant_id = ?", (tenant_id,))]
+        conn.execute("DELETE FROM tenants WHERE tenant_id = ?", (tenant_id,))
+    return dids
+
+
+def export_tenant(tenant_id: str) -> dict:
+    """Everything stored for this account, without passwords or robot tokens."""
+    with get_conn() as conn:
+        rows = lambda q, *a: [dict(r) for r in conn.execute(q, a)]  # noqa: E731
+        account = rows("SELECT tenant_id, email, owner_name, home_city, tts_voice, persona_prompt, created_at "
+                       "FROM tenants WHERE tenant_id = ?", tenant_id)
+        return {
+            "account": account[0] if account else None,
+            "robots": rows("SELECT device_id, name, fw_version, volume, muted, last_seen FROM devices WHERE tenant_id = ?", tenant_id),
+            "conversations": rows("SELECT device_id, user_text, reply_text, intent, created_at FROM conversations "
+                                  "WHERE tenant_id = ? ORDER BY id", tenant_id),
+            "alarms": rows("SELECT device_id, kind, label, trigger_at, repeat_daily, enabled, fired FROM alarms WHERE tenant_id = ?", tenant_id),
+            "routines": rows("SELECT * FROM routines WHERE tenant_id = ?", tenant_id),
+            "lists": rows("SELECT list_name, text, created_at FROM list_items WHERE tenant_id = ?", tenant_id),
+            "memories": rows("SELECT text, created_at FROM memories WHERE tenant_id = ?", tenant_id),
+            "smart_devices": rows("SELECT * FROM smart_devices WHERE tenant_id = ?", tenant_id),
+            "mesh_nodes": rows("SELECT * FROM mesh_nodes WHERE tenant_id = ?", tenant_id),
+            "circle": rows("SELECT t.email, c.accepted, c.created_at FROM circle c JOIN tenants t ON t.tenant_id = "
+                           "CASE WHEN c.from_tenant = ? THEN c.to_tenant ELSE c.from_tenant END "
+                           "WHERE c.from_tenant = ? OR c.to_tenant = ?", tenant_id, tenant_id, tenant_id),
+        }

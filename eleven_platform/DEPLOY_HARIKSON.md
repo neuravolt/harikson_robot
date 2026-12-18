@@ -109,3 +109,19 @@ Paid options need a key in `/etc/harikson.env`, then `pm2 restart harikson`:
 
 A paid provider that fails falls back to the free one. Hindi: an owner who picks a Hindi voice
 (Swara or Madhur) in Personalize is heard and answered in Hindi.
+
+## Password reset email
+
+"Forgot password?" emails a one-use link (valid 30 minutes). Add an SMTP account to
+`/etc/harikson.env`, then `pm2 restart harikson`:
+
+```
+SMTP_HOST=smtp.hostinger.com
+SMTP_PORT=587
+SMTP_USER=no-reply@neuravolt.in
+SMTP_PASS=...
+SMTP_FROM=Harikson <no-reply@neuravolt.in>
+```
+
+Without it, reset requests are logged and no email goes out. Changing or resetting a password
+signs that account out everywhere. After this release everyone signs in once more.
