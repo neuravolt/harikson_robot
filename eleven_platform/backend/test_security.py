@@ -208,7 +208,7 @@ assert r.status_code == 200 and r.json()["active"] == "claude"
 assert server.llm_config() == {"provider": "claude", "model": "claude-haiku-5-5", "base_url": ""}
 assert "key" not in json.dumps(r.json()).replace("key_set", "")  # keys never sent to the portal
 seen = {}
-def fake_stream(cfg, system, turns):
+def fake_stream(cfg, system, turns, tools=None):
     seen.update(cfg=cfg, turns=turns)
     yield "Hello there. "
     yield "How can I help?"
@@ -230,5 +230,68 @@ os.environ["ANTHROPIC_API_KEY"] = "x"
 llm.check_latency = lambda cfg: {"ok": True, "first_ms": 5, "total_ms": 9, "reply": "hi"}
 res = c.post("/api/admin/llm/check", json={}, headers=BOSS).json()["results"]
 assert [x["provider"] for x in res] == ["claude"], res  # only providers with a key
+
+# AI tools: every value the AI sends is checked; actions really happen
+class FakeWS:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+boss_tid = server.jwt.decode(BOSS["Authorization"][7:], server.JWT_SECRET, algorithms=["HS256"])["sub"]
+boss = db.get_tenant_by_id(boss_tid)
+st = {"tenant_id": boss_tid, "device_id": "PR-TOOLS", "volume": 70}
+ws = FakeWS()
+tool = lambda n, a: asyncio.run(server.run_tool(ws, st, boss, n, a))  # noqa: E731
+assert tool("set_volume", {"level": 150}) == "Volume set to 100 percent." and st["volume"] == 100
+assert ws.sent[-1] == {"type": "config", "volume": 100}
+assert "did not catch" in tool("set_volume", {"level": "loud"})
+assert tool("set_timer", {"seconds": 300}) == "Timer set for 5 minutes."
+assert "24 hours" in tool("set_timer", {"seconds": 0})
+assert "could not understand" in tool("set_alarm", {"time": "25:00", "kind": "alarm"})
+assert "could not understand" in tool("set_alarm", {"time": "06:00", "date": "2020-01-01", "kind": "alarm"})
+r = tool("set_alarm", {"time": "06:30", "kind": "alarm", "daily": True})
+assert r.startswith("Alarm set for 6:30 AM") and r.endswith("every day."), r
+r = tool("set_alarm", {"time": "21:00", "kind": "reminder", "label": "take medicine"})
+assert r.startswith("I will remind you to take medicine at 9:00 PM"), r
+mine = [a for a in db.list_alarms(boss_tid) if a["device_id"] == "PR-TOOLS"]
+assert sorted(a["kind"] for a in mine) == ["alarm", "reminder", "timer"]
+assert "take medicine" in tool("list_alarms", {}) and tool("list_alarms", {"kind": "alarm"}).startswith("You have 1:")
+assert tool("cancel_alarm", {"time": "6:30"}) == "Cancelled."
+assert "could not find" in tool("cancel_alarm", {"time": "07:45"})
+assert tool("add_to_list", {"item": "milk", "list": "todo"}) == "Added milk to your to-do list."
+assert tool("gesture", {"name": "raise"}) == "Sure!" and ws.sent[-1]["name"] == "raise"
+assert tool("no_such_tool", {}) == ""
+assert tool("cancel_alarm", {"all": True}).startswith("Cancelled")
+
+# Tool calls reach the robot in order with the spoken text
+def fake_tools(cfg, system, turns, tools):
+    assert {t["name"] for t in tools} >= {"set_alarm", "set_volume"}
+    yield "Okay. "
+    yield {"tool": "set_volume", "args": {"level": 20}}
+llm.stream_reply = fake_tools
+async def collect():
+    q = asyncio.Queue()
+    await asyncio.to_thread(server.stream_llm_sentences_sync, "quieter", [], boss, q, asyncio.get_running_loop(), 70)
+    out = []
+    while (x := await q.get()) is not None:
+        out.append(x)
+    return out
+assert asyncio.run(collect()) == ["Okay.", {"tool": "set_volume", "args": {"level": 20}}]
+
+# Provider adapters turn each API's tool-call format into the same dict
+import importlib  # noqa: E402
+llm = importlib.reload(llm)
+class FakeResp:
+    def __init__(self, lines): self.lines = lines
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def raise_for_status(self): pass
+    def iter_lines(self, decode_unicode=True): return iter(self.lines)
+llm.HTTP.post = lambda *a, **k: FakeResp([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"set_timer","arguments":"{\\"sec"}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"onds\\": 60}"}}]}}]}',
+    "data: [DONE]"])
+assert list(llm.stream_reply({"provider": "openai"}, "s", [], server.TOOLS)) == [{"tool": "set_timer", "args": {"seconds": 60}}]
+llm.HTTP.post = lambda *a, **k: FakeResp([
+    'data: {"candidates":[{"content":{"parts":[{"text":"Sure. "},{"functionCall":{"name":"gesture","args":{"name":"wave"}}}]}}]}'])
+assert list(llm.stream_reply({"provider": "gemini"}, "s", [], server.TOOLS)) == ["Sure. ", {"tool": "gesture", "args": {"name": "wave"}}]
 
 print("all security checks passed")

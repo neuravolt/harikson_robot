@@ -5,7 +5,8 @@ database or the portal: GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY,
 CUSTOM_LLM_API_KEY (optional, for a self-hosted OpenAI-compatible server such
 as Ollama or vLLM).
 
-stream_reply() yields text pieces as the model writes them.
+stream_reply() yields text pieces as the model writes them, and
+{"tool": name, "args": {...}} for each tool the model calls.
 """
 
 import json
@@ -54,13 +55,25 @@ def _sse_json(r: requests.Response) -> Iterator[dict]:
             continue
 
 
-def _gemini(model, system, turns, max_tokens) -> Iterator[str]:
+def _tool_call(name, raw) -> dict:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            raw = {}
+    return {"tool": name, "args": raw if isinstance(raw, dict) else {}}
+
+
+def _gemini(model, system, turns, max_tokens, tools=None) -> Iterator:
     contents = [{"role": "model" if t["role"] == "assistant" else "user", "parts": [{"text": t["content"]}]} for t in turns]
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": contents,
         "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "maxOutputTokens": max_tokens},
     }
+    if tools:
+        payload["tools"] = [{"functionDeclarations": [
+            {"name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in tools]}]
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
     with HTTP.post(url, json=payload, stream=True, timeout=(4, TIMEOUT),
                    headers={"x-goog-api-key": os.environ.get("GEMINI_API_KEY", "")}) as r:
@@ -70,9 +83,11 @@ def _gemini(model, system, turns, max_tokens) -> Iterator[str]:
                 for part in (cand.get("content") or {}).get("parts") or []:
                     if isinstance(part.get("text"), str):
                         yield part["text"]
+                    elif part.get("functionCall"):
+                        yield _tool_call(part["functionCall"].get("name", ""), part["functionCall"].get("args") or {})
 
 
-def _claude_stream(model, system, turns, max_tokens) -> Iterator[str]:
+def _claude_stream(model, system, turns, max_tokens, tools=None) -> Iterator:
     global _claude
     if _claude is None:
         _claude = anthropic.Anthropic(timeout=anthropic.Timeout(TIMEOUT, connect=4.0), max_retries=1)
@@ -85,38 +100,57 @@ def _claude_stream(model, system, turns, max_tokens) -> Iterator[str]:
     )
     if model in CLAUDE_FALLBACK_MODELS:
         kwargs.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
+    if tools:
+        kwargs["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     with _claude.beta.messages.stream(**kwargs) as stream:
         yield from stream.text_stream
+        final = stream.get_final_message()
+    if final.stop_reason == "refusal":
+        return
+    for block in final.content:
+        if block.type == "tool_use":
+            yield _tool_call(block.name, block.input)
 
 
-def _openai_compatible(base_url, key, model, system, turns, max_tokens) -> Iterator[str]:
+def _openai_compatible(base_url, key, model, system, turns, max_tokens, tools=None) -> Iterator:
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     payload = {"model": model, "stream": True, "max_tokens": max_tokens,
                "messages": [{"role": "system", "content": system}] + turns}
+    if tools:
+        payload["tools"] = [{"type": "function", "function": t} for t in tools]
+    calls: dict[int, dict] = {}  # tool calls arrive in pieces, by index
     with HTTP.post(base_url.rstrip("/") + "/chat/completions", json=payload, headers=headers,
                    stream=True, timeout=(4, TIMEOUT)) as r:
         r.raise_for_status()
         for chunk in _sse_json(r):
             for choice in chunk.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if isinstance(text, str):
-                    yield text
+                delta = choice.get("delta") or {}
+                if isinstance(delta.get("content"), str):
+                    yield delta["content"]
+                for tc in delta.get("tool_calls") or []:
+                    c = calls.setdefault(tc.get("index", 0), {"name": "", "args": ""})
+                    fn = tc.get("function") or {}
+                    c["name"] += fn.get("name") or ""
+                    c["args"] += fn.get("arguments") or ""
+    for c in calls.values():
+        yield _tool_call(c["name"], c["args"])
 
 
-def stream_reply(cfg: dict, system: str, turns: list[dict]) -> Iterator[str]:
-    """cfg: {"provider", "model", "base_url"}. turns: [{"role": "user"|"assistant", "content"}]."""
+def stream_reply(cfg: dict, system: str, turns: list[dict], tools: list[dict] | None = None) -> Iterator:
+    """cfg: {"provider", "model", "base_url"}. turns: [{"role": "user"|"assistant", "content"}].
+    tools: [{"name", "description", "parameters": JSON schema}] (same shape for every provider)."""
     p, model = cfg["provider"], cfg.get("model") or DEFAULT_MODELS[cfg["provider"]]
     if p == "gemini":
-        return _gemini(model, system, turns, 120)
+        return _gemini(model, system, turns, 120, tools)
     if p == "claude":
         # thinking tokens count toward max_tokens; replies stay short via the prompt
-        return _claude_stream(model, system, turns, 1024)
+        return _claude_stream(model, system, turns, 1024, tools)
     if p == "openai":
-        return _openai_compatible("https://api.openai.com/v1", os.environ.get("OPENAI_API_KEY", ""), model, system, turns, 120)
+        return _openai_compatible("https://api.openai.com/v1", os.environ.get("OPENAI_API_KEY", ""), model, system, turns, 120, tools)
     if p == "custom":
         if not cfg.get("base_url"):
             raise ValueError("custom LLM needs a base URL")
-        return _openai_compatible(cfg["base_url"], os.environ.get("CUSTOM_LLM_API_KEY", ""), model, system, turns, 120)
+        return _openai_compatible(cfg["base_url"], os.environ.get("CUSTOM_LLM_API_KEY", ""), model, system, turns, 120, tools)
     raise ValueError(f"unknown provider {p}")
 
 
@@ -127,6 +161,8 @@ def check_latency(cfg: dict) -> dict:
     text = ""
     try:
         for piece in stream_reply(cfg, "Reply in one short sentence.", [{"role": "user", "content": "Say hello."}]):
+            if isinstance(piece, dict):
+                continue
             if first is None and piece.strip():
                 first = time.monotonic()
             text += piece

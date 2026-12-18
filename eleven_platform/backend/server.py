@@ -7,7 +7,7 @@ Run:
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import io
 import json
@@ -210,52 +210,6 @@ def stt_sync(pcm: bytes) -> str:
         return ""
 
 
-def _parse_volume_command(text: str, current_vol: int) -> tuple[int, str] | None:
-    low = re.sub(r"\s+", " ", text.lower()).strip()
-    has_vol_word = bool(re.search(r"\b(volume|awaaz|awaz|sound|voice|vol)\b", low))
-    if re.search(r"\b(mute|unmute)\b", low):
-        if "unmute" in low:
-            v = current_vol if current_vol > 0 else 50
-            return v, f"Volume set to {v} percent."
-        return 0, "Volume muted."
-    if not has_vol_word and "%" not in low and "percent" not in low:
-        if not re.search(r"\b(louder|quieter|softer)\b", low):
-            return None
-    m_num = re.search(r"(\d{1,3})\s*(?:%|percent|pratishat)?", low)
-    if m_num:
-        v = max(0, min(100, int(m_num.group(1))))
-        return v, f"Volume set to {v} percent."
-    if re.search(r"\b(full|max|maximum|pura)\b", low):
-        return 100, "Volume set to 100 percent."
-    if re.search(r"\b(zero|off|band|silent)\b", low):
-        return 0, "Volume muted."
-    if re.search(r"\b(badha|badhao|bada|bado|zyada|jyada|up|increase|high|louder|raise|tez)\b", low):
-        v = min(100, current_vol + 15)
-        return v, f"Volume increased to {v} percent."
-    if re.search(r"\b(kam|km|ghata|ghatao|down|decrease|low|lower|softer|quieter|slow|dheere|dhire)\b", low):
-        v = max(5, current_vol - 15)
-        return v, f"Volume decreased to {v} percent."
-    return None
-
-
-def _check_time_date_command(text: str) -> str | None:
-    low = re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
-    asks_time = bool(re.search(r"\b(time|baje|samay|clock)\b", low)) and bool(
-        re.search(r"\b(what|whats|tell|current|now|kya|kitne|hua|batao|btado|is)\b", low) or low in {"time", "current time"}
-    )
-    asks_date = bool(re.search(r"\b(date|tarikh|tareekh|day today)\b", low)) and bool(
-        re.search(r"\b(what|whats|tell|today|todays|aaj|which|kya|batao|is)\b", low) or low in {"date", "todays date"}
-    )
-    if not asks_time and not asks_date:
-        return None
-    now = datetime.now(IST)
-    t_str = now.strftime("%I:%M %p").lstrip("0")
-    d_str = now.strftime("%A, %B %d, %Y").replace(" 0", " ")
-    if asks_time and asks_date:
-        return f"Today is {d_str}, and the time is {t_str}."
-    return f"Today is {d_str}." if asks_date else f"It is {t_str}."
-
-
 def fetch_weather_sync(text: str, default_city: str = "Delhi") -> str | None:
     low = re.sub(r"[^a-z0-9 ]", " ", text.lower()).strip()
     if not re.search(r"\b(weather|mausam|temperature|temp|forecast|rain|barish|baarish)\b", low):
@@ -330,28 +284,194 @@ def llm_config() -> dict:
             "base_url": cfg.get("base_url", "")}
 
 
-def _system_prompt(tenant: dict) -> str:
+def _system_prompt(tenant: dict, volume: int | None = None) -> str:
     now_str = datetime.now(IST).strftime("%A, %B %d, %Y %I:%M %p")
     extra = f" Owner: {tenant['owner_name']}. Home city: {tenant['home_city']}."
+    if volume is not None:
+        extra += f" Robot volume now: {volume} percent."
     if tenant.get("persona_prompt"):
         extra += f" Persona: {tenant['persona_prompt']}."
     return (
-        f"You are Harikson, a warm natural voice assistant like Alexa. Current local time: {now_str}.{extra} "
+        f"You are Harikson, a warm natural voice assistant like Alexa. Current local time in India: {now_str}.{extra} "
         "Always reply in simple, natural English in 1 to 2 short spoken sentences with no markdown or symbols. "
-        "Use conversation history to understand follow-up questions and pronouns."
+        "Use conversation history to understand follow-up questions and pronouns. "
+        "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures and live weather. "
+        "Never say you did one of these without calling its tool. When you call a tool, do not describe the action "
+        "yourself: the robot speaks the confirmation. Numbers inside a question (like 50 percent of 200) are not volume commands."
     )
 
 
-def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict, sent_q: asyncio.Queue, loop: asyncio.AbstractEventLoop) -> None:
+# Tools the AI can call. One shape for every provider (llm.py converts it).
+# Only simple JSON-schema features: Gemini accepts a subset.
+TOOLS = [
+    {"name": "set_volume", "description": "Set the robot's speaker volume. 0 mutes.",
+     "parameters": {"type": "object", "properties": {"level": {"type": "integer", "description": "0 to 100"}}, "required": ["level"]}},
+    {"name": "set_timer", "description": "Start a countdown timer.",
+     "parameters": {"type": "object", "properties": {
+         "seconds": {"type": "integer", "description": "length in seconds"},
+         "label": {"type": "string", "description": "short name, optional"}}, "required": ["seconds"]}},
+    {"name": "set_alarm", "description": "Set an alarm or a spoken reminder at a clock time (India time).",
+     "parameters": {"type": "object", "properties": {
+         "time": {"type": "string", "description": "24-hour HH:MM, e.g. 06:30"},
+         "date": {"type": "string", "description": "YYYY-MM-DD; leave out for the next time this clock time comes"},
+         "daily": {"type": "boolean", "description": "repeat every day"},
+         "kind": {"type": "string", "enum": ["alarm", "reminder"]},
+         "label": {"type": "string", "description": "what to remind about, short"}}, "required": ["time", "kind"]}},
+    {"name": "list_alarms", "description": "Tell the user which alarms, reminders and timers are set.",
+     "parameters": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["any", "alarm", "reminder", "timer"]}}}},
+    {"name": "cancel_alarm", "description": "Cancel alarms, reminders or timers: the one at a clock time, or all.",
+     "parameters": {"type": "object", "properties": {
+         "time": {"type": "string", "description": "24-hour HH:MM of the one to cancel"},
+         "all": {"type": "boolean", "description": "cancel every one"}}}},
+    {"name": "add_to_list", "description": "Add an item to the shopping list or to-do list.",
+     "parameters": {"type": "object", "properties": {
+         "item": {"type": "string"}, "list": {"type": "string", "enum": ["shopping", "todo"]}}, "required": ["item"]}},
+    {"name": "smart_home", "description": "Turn a smart home device on or off.",
+     "parameters": {"type": "object", "properties": {
+         "device": {"type": "string", "description": "device name, e.g. bedroom light"},
+         "on": {"type": "boolean"}}, "required": ["device", "on"]}},
+    {"name": "gesture", "description": "Move the robot's hand.",
+     "parameters": {"type": "object", "properties": {"name": {"type": "string", "enum": ["wave", "raise"]}}, "required": ["name"]}},
+    {"name": "get_weather", "description": "Live weather for a city (the home city if none is said).",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+]
+
+
+def _say_time(ts: int) -> str:
+    t = datetime.fromtimestamp(ts, IST)
+    now = datetime.now(IST)
+    day = "today" if t.date() == now.date() else "tomorrow" if (t.date() - now.date()).days == 1 else t.strftime("%A %B %d").replace(" 0", " ")
+    return f"{t.strftime('%I:%M %p').lstrip('0')} {day}"
+
+
+def _say_duration(sec: int) -> str:
+    h, rem = divmod(sec, 3600)
+    m, s_ = divmod(rem, 60)
+    parts = [f"{h} hour{'s' * (h != 1)}" if h else "", f"{m} minute{'s' * (m != 1)}" if m else "", f"{s_} second{'s' * (s_ != 1)}" if s_ else ""]
+    return " ".join(p for p in parts if p)
+
+
+def _alarm_at(hhmm: str, date: str | None) -> int | None:
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", (hhmm or "").strip())
+    if not m:
+        return None
+    now = datetime.now(IST)
+    try:
+        day = datetime.strptime(date, "%Y-%m-%d").date() if date else now.date()
+    except ValueError:
+        return None
+    t = datetime(day.year, day.month, day.day, int(m.group(1)), int(m.group(2)), tzinfo=IST)
+    if t <= now:
+        if date:
+            return None  # a past date the user named
+        t += timedelta(days=1)
+    return int(t.timestamp())
+
+
+async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict) -> str:
+    """Do what the AI asked; return the sentence the robot says. Every value is checked:
+    the AI's output is untrusted input."""
+    tid, did = state["tenant_id"], state["device_id"]
+    label = str(args.get("label") or "")[:40].strip()
+    if name == "set_volume":
+        try:
+            level = max(0, min(100, int(args.get("level"))))
+        except (TypeError, ValueError):
+            return "Sorry, I did not catch the volume level."
+        state["volume"] = level
+        db.set_device_audio_state(tid, did, volume=level)
+        await ws.send_text(json.dumps({"type": "config", "volume": level}))
+        return "Volume muted." if level == 0 else f"Volume set to {level} percent."
+    if name == "set_timer":
+        try:
+            sec = int(args.get("seconds"))
+        except (TypeError, ValueError):
+            sec = 0
+        if not 1 <= sec <= 24 * 3600:
+            return "Timers can be from one second to 24 hours."
+        db.create_alarm(tid, did, "timer", label or f"{_say_duration(sec)} timer", int(time.time()) + sec)
+        await push_alarms(did)
+        return f"Timer set for {_say_duration(sec)}."
+    if name == "set_alarm":
+        kind = "reminder" if args.get("kind") == "reminder" else "alarm"
+        at = _alarm_at(str(args.get("time") or ""), args.get("date") or None)
+        if not at:
+            return "Sorry, I could not understand that time."
+        daily = bool(args.get("daily"))
+        if len(db.robot_alarms(did)) >= db.ROBOT_ALARM_MAX:
+            return f"You already have {db.ROBOT_ALARM_MAX} alarms. Please cancel one first."
+        db.create_alarm(tid, did, kind, label or ("Reminder" if kind == "reminder" else "Alarm"), at, daily)
+        await push_alarms(did)
+        when = _say_time(at) + (", every day" if daily else "")
+        if kind == "reminder":
+            return f"I will remind you{' to ' + label if label else ''} at {when}."
+        return f"Alarm set for {when}."
+    if name == "list_alarms":
+        kind = args.get("kind") if args.get("kind") in ("alarm", "reminder", "timer") else None
+        rows = [a for a in db.list_alarms(tid) if a["enabled"] and not a["fired"] and (not kind or a["kind"] == kind)]
+        if not rows:
+            return "You have nothing set."
+        said = [f"{a['label']} at {_say_time(a['trigger_at'])}" for a in rows[:5]]
+        more = f", and {len(rows) - 5} more" if len(rows) > 5 else ""
+        return f"You have {len(rows)}: " + ", ".join(said) + more + "."
+    if name == "cancel_alarm":
+        rows = [a for a in db.list_alarms(tid) if a["enabled"] and not a["fired"]]
+        if not args.get("all"):
+            hhmm = str(args.get("time") or "").strip().zfill(5)
+            rows = [a for a in rows if datetime.fromtimestamp(a["trigger_at"], IST).strftime("%H:%M") == hhmm]
+        if not rows:
+            return "I could not find that alarm."
+        for dev in {db.delete_alarm(tid, a["id"]) for a in rows}:
+            if dev:
+                await push_alarms(dev)
+        return f"Cancelled {len(rows)}." if len(rows) > 1 else "Cancelled."
+    if name == "add_to_list":
+        item = str(args.get("item") or "").strip()[:80]
+        if not item:
+            return "What should I add?"
+        lst = "todo" if args.get("list") == "todo" else "shopping"
+        db.add_list_item(tid, item, lst)
+        return f"Added {item} to your {'to-do' if lst == 'todo' else 'shopping'} list."
+    if name == "smart_home":
+        target = str(args.get("device") or "").lower().strip()
+        on = bool(args.get("on"))
+        for sd in db.list_smart_devices(tid):
+            n = sd["name"].lower()
+            if target and (target in n or n in target):
+                db.toggle_smart_device(tid, sd["id"], on)
+                await ws.send_text(json.dumps({"type": "mesh_relay", "target": sd["name"], "protocol": sd["protocol"], "on": on}))
+                return f"Turned {'on' if on else 'off'} {sd['name']}."
+        return "I could not find that device. You can add it in the app."
+    if name == "gesture":
+        g = "raise" if args.get("name") == "raise" else "wave"
+        await ws.send_text(json.dumps({"type": "gesture", "name": g, "arm": "right"}))
+        return "Sure!"
+    if name == "get_weather":
+        city = re.sub(r"[^A-Za-z .-]", "", str(args.get("city") or ""))[:40].strip()
+        return await asyncio.to_thread(fetch_weather_sync, f"weather in {city}" if city else "weather", ten["home_city"]) or ""
+    log.warning("AI asked for unknown tool %r", name)
+    return ""
+
+
+def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict, sent_q: asyncio.Queue,
+                              loop: asyncio.AbstractEventLoop, volume: int | None = None) -> None:
+    """Puts sentences (str) and tool calls (dict) on sent_q in order, then None."""
     turns = []
     for row in history[-10:]:
         turns.append({"role": "user", "content": row["user_text"]})
         turns.append({"role": "assistant", "content": row["reply_text"]})
     turns.append({"role": "user", "content": user_text})
     cfg = llm_config()
+    put = lambda item: loop.call_soon_threadsafe(sent_q.put_nowait, item)  # noqa: E731
     buf = ""
     try:
-        for delta in llm.stream_reply(cfg, _system_prompt(tenant), turns):
+        for delta in llm.stream_reply(cfg, _system_prompt(tenant, volume), turns, TOOLS):
+            if isinstance(delta, dict):
+                if buf.strip():
+                    put(buf.strip())
+                buf = ""
+                put(delta)
+                continue
             buf += delta
             while True:
                 m = re.match(r"^(.*?[.!?](?:\s+|$))(.*)$", buf, flags=re.S)
@@ -360,14 +480,14 @@ def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict,
                 s = m.group(1).strip()
                 buf = m.group(2)
                 if s:
-                    loop.call_soon_threadsafe(sent_q.put_nowait, s)
+                    put(s)
         if buf.strip():
-            loop.call_soon_threadsafe(sent_q.put_nowait, buf.strip())
+            put(buf.strip())
     except Exception as exc:
         log.error("%s stream failed: %s", cfg["provider"], exc)
-        loop.call_soon_threadsafe(sent_q.put_nowait, "Sorry, I could not reach the AI right now.")
+        put("Sorry, I could not reach the AI right now.")
     finally:
-        loop.call_soon_threadsafe(sent_q.put_nowait, None)
+        put(None)
 
 
 # ===================== Device Audio Streaming Helpers =====================
@@ -994,76 +1114,11 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
     ).strip() or text
     q_norm = re.sub(r"[^a-z0-9 ]", "", question.lower()).strip()
 
-    # 1) Voice Timer ("set a 5 minute timer")
-    m_timer = re.search(r"(?:set|start)\s+(?:a\s+)?(\d+)\s*(second|sec|seconds|minute|min|minutes|hour|hr|hours)\s+timer", q_norm)
-    if m_timer:
-        val = int(m_timer.group(1))
-        unit = m_timer.group(2)
-        secs = val * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
-        db.create_alarm(tid, did, "timer", f"{val} {unit}", int(time.time()) + secs)
-        await push_alarms(did)
-        reply = f"Timer set for {val} {unit}."
-        db.add_conversation(tid, did, question, reply, "timer")
-        await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
-        return
-
-    # 2) Shopping / To-do List ("add milk to my list")
-    m_list = re.match(r"^(?:add|put)\s+(.+?)\s+(?:to|on|in)\s+(?:my\s+)?(?:shopping\s+|todo\s+|to do\s+)?list$", q_norm)
-    if m_list:
-        item = m_list.group(1).strip()
-        db.add_list_item(tid, item, "shopping")
-        reply = f"Added {item} to your list."
-        db.add_conversation(tid, did, question, reply, "list")
-        await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
-        return
-
-    # 3) Smart Home / Mesh control ("turn on bedroom light")
-    m_sm = re.match(r"^(?:turn|switch)\s+(on|off)\s+(?:the\s+)?(.+)$", q_norm)
-    if m_sm:
-        turn_on = (m_sm.group(1) == "on")
-        target = m_sm.group(2).strip()
-        for sd in db.list_smart_devices(tid):
-            if target in sd["name"].lower() or sd["name"].lower() in target:
-                db.toggle_smart_device(tid, sd["id"], turn_on)
-                await ws.send_text(json.dumps({"type": "mesh_relay", "target": sd["name"], "protocol": sd["protocol"], "on": turn_on}))
-                reply = f"Turned {'on' if turn_on else 'off'} {sd['name']}."
-                db.add_conversation(tid, did, question, reply, "smart_home")
-                await send_pcm_turn(ws, turn, await tts_pcm_async(reply, voice), state, follow_up=True)
-                return
-
-    # 4) Volume, Goodbye, Hand Gesture, Time, Weather, Music
-    vol_cmd = _parse_volume_command(question, state["volume"])
-    if vol_cmd and not state["awaiting_song"]:
-        new_vol, vol_reply = vol_cmd
-        state["volume"] = new_vol
-        db.set_device_audio_state(tid, did, volume=new_vol)
-        await ws.send_text(json.dumps({"type": "config", "volume": new_vol}))
-        db.add_conversation(tid, did, question, vol_reply, "volume")
-        await send_pcm_turn(ws, turn, await tts_pcm_async(vol_reply, voice), state, follow_up=True)
-        return
-
+    # Alarms, timers, volume, lists, smart home, gestures, weather: AI tools (step 5)
     if q_norm in GOODBYE_PHRASES:
         state["awaiting_song"] = False
         await ws.send_text(json.dumps({"type": "gesture", "name": "wave", "arm": "right"}))
         await send_pcm_turn(ws, turn, await tts_pcm_async("Goodbye! Say Harikson whenever you need me.", voice), state, follow_up=False)
-        return
-
-    if re.search(r"\b(wave|haath|hath|hands?)\b", q_norm) and re.search(r"\b(wave|hilao|move|raise|up|hello|hi)\b", q_norm):
-        g_name = "raise" if re.search(r"\b(raise|up|upar)\b", q_norm) else "wave"
-        await ws.send_text(json.dumps({"type": "gesture", "name": g_name, "arm": "right"}))
-        await send_pcm_turn(ws, turn, await tts_pcm_async("Sure!", voice), state, follow_up=True)
-        return
-
-    time_reply = _check_time_date_command(question)
-    if time_reply and not state["awaiting_song"]:
-        db.add_conversation(tid, did, question, time_reply, "time")
-        await send_pcm_turn(ws, turn, await tts_pcm_async(time_reply, voice), state, follow_up=True)
-        return
-
-    wx = await asyncio.to_thread(fetch_weather_sync, question, ten["home_city"]) if not state["awaiting_song"] else None
-    if wx:
-        db.add_conversation(tid, did, question, wx, "weather")
-        await send_pcm_turn(ws, turn, await tts_pcm_async(wx, voice), state, follow_up=True)
         return
 
     song = None
@@ -1117,13 +1172,17 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
     history = db.get_recent_conversations(tid, limit=10)
     sent_q: asyncio.Queue[str | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()
-    gem_task = asyncio.create_task(asyncio.to_thread(stream_llm_sentences_sync, question, history, ten, sent_q, loop))
+    gem_task = asyncio.create_task(asyncio.to_thread(stream_llm_sentences_sync, question, history, ten, sent_q, loop, state["volume"]))
     pace = {"started": False, "t_next": time.monotonic(), "chunk_idx": 0}
     parts = []
     while True:
         s = await sent_q.get()
         if s is None or state["turn"] != turn:
             break
+        if isinstance(s, dict):
+            s = await run_tool(ws, state, ten, s["tool"], s["args"])
+            if not s:
+                continue
         parts.append(s)
         if not await stream_tts_pipe(ws, turn, s, voice, state, pace):
             break
