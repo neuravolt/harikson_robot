@@ -164,3 +164,12 @@ Recordings are in `/var/lib/harikson/voice` (2 minutes at most). They are delete
 (`HARIKSON_VOICE_DAYS` changes it); the transcript stays. They are not in the nightly backup, so a
 deleted recording is really gone. nginx allows 5 MB on `/api/messages/voice`.
 Transcripts go to the speech provider and summaries to the AI provider chosen in Admin.
+
+## Notifications, support and admin
+
+- Notifications need no account or key. The signing key is made on first use: `/var/lib/harikson/vapid.pem` (root only).
+  It is not in the backup; if it is lost, people turn notifications on again.
+- Warranty is 365 days from the first pairing; `HARIKSON_WARRANTY_DAYS` in `/etc/harikson.env` changes it.
+- AI prices and the rupee rate start as defaults. Check them in Admin → AI → Prices.
+- The audit log keeps one year, with IP addresses. Admin → Overview → Health shows the last backup.
+- An update that fails or rolls back on 3 robots pauses by itself (Admin → Robots → Continue).

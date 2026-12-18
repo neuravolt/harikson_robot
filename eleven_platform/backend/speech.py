@@ -14,6 +14,8 @@ import edge_tts
 import requests
 import speech_recognition as sr
 
+import usage
+
 log = logging.getLogger("harikson")
 
 STT_PROVIDERS = ("google", "deepgram", "openai")
@@ -78,15 +80,21 @@ def _openai_stt(wav: bytes, lang: str) -> str:
 
 
 def transcribe(wav: bytes, lang: str, cfg: dict) -> str:
-    p = cfg["stt"]
+    p, seconds = cfg["stt"], len(wav) / 32000  # 16 kHz, 16 bit
     if p != "google" and key_set(p):
         try:
-            return (_deepgram if p == "deepgram" else _openai_stt)(wav, lang)
+            text = (_deepgram if p == "deepgram" else _openai_stt)(wav, lang)
+            usage.record(f"stt:{p}", seconds)
+            return text
         except Exception as exc:
+            usage.record(f"stt:{p}", 0, error=True)
             log.error("%s STT failed, using free Google: %s", p, exc)
     try:
-        return _google(wav, lang)
+        text = _google(wav, lang)
+        usage.record("stt:google", seconds)
+        return text
     except Exception as exc:
+        usage.record("stt:google", 0, error=True)
         log.error("Google STT failed: %s", exc)
         return ""
 
@@ -134,13 +142,17 @@ async def mp3_stream(text: str, voice: str, cfg: dict):
         sent = False
         try:
             async for c in _openai_mp3(text, cfg["openai_voice"], language(voice)):
+                if not sent:
+                    usage.record("tts:openai", len(text))
                 sent = True
                 yield c
             return
         except Exception as exc:
             if sent:
                 raise
+            usage.record("tts:openai", 0, error=True)
             log.error("OpenAI TTS failed, using free Edge voice: %s", exc)
+    usage.record("tts:edge", len(text))
     async for c in _edge_mp3(text, voice):
         yield c
 

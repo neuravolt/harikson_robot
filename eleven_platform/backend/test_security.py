@@ -212,6 +212,7 @@ def fake_stream(cfg, system, turns, tools=None):
     seen.update(cfg=cfg, turns=turns)
     yield "Hello there. "
     yield "How can I help?"
+REAL_STREAM = llm.stream_reply
 llm.stream_reply = fake_stream
 import asyncio  # noqa: E402
 async def run_turn():
@@ -757,5 +758,156 @@ assert vt("set_away", {"on": False}).startswith("Welcome back! You have")
 rs["profile_until"] = 1
 assert server.active_profile(rs) is None                                    # locks itself
 assert F("delete", f"/{ps['Priya']}").status_code == 200 and not [m for m in db.list_memories(tV, profile_id=ps["Priya"]) if m["profile_id"]]
+
+
+# ---------- Batch 4: support desk, reports, rollout, AI cost, notifications, audit ----------
+import push  # noqa: E402
+import usage  # noqa: E402
+P1, P2 = auth("p1@x.in"), auth("p2@x.in")
+me1, me2 = (c.get("/api/tenant/me", headers=h).json()["tenant"]["tenant_id"] for h in (P1, P2))
+J = lambda m, path, h, **j: getattr(c, m)(path, headers=h, **({"json": j} if j else {}))  # noqa: E731
+for m, path in (("get", "tickets"), ("get", "audit"), ("get", "health"), ("get", "ai-usage"), ("get", "announcements"), ("post", "moderate"), ("post", "tickets/1")):
+    assert getattr(c, m)(f"/api/admin/{path}", headers=P1).status_code in (403, 422), path   # admins only
+    assert getattr(c, m)(f"/api/admin/{path}").status_code == 401, path
+assert J("post", "/api/admin/moderate", P1, tenant_id=me2, on=True).status_code == 403
+
+# robots of P1: bought two, one is returned and replaced
+facs = {r["device_id"]: r["secret"] for r in J("post", "/api/admin/factory", BOSS, device_ids=["PR-0A0A0A01", "PR-0A0A0A02"]).json()["robots"]}
+tok1 = c.post("/v1/register", json={"device_id": "PR-0A0A0A01", "factory_secret": facs["PR-0A0A0A01"]}).json()["device_token"]
+assert db.inventory("PR-0A0A0A01")["activated_at"] == 0
+assert pair(P1, "PR-0A0A0A01", db.new_pair_code("PR-0A0A0A01")).status_code == 200
+inv = db.inventory("PR-0A0A0A01")
+assert inv["activated_at"] and inv["warranty_until"] - inv["activated_at"] == db.WARRANTY
+assert J("get", "/api/devices", P1).json()["devices"][0]["warranty_until"] == inv["warranty_until"]
+
+# tickets: only mine, reply both ways, return with replacement
+assert J("post", "/api/support", P1, category="return", text="It does not turn on").status_code == 400                       # which robot?
+assert J("post", "/api/support", P2, category="return", text="It does not turn on", device_id="PR-0A0A0A01").status_code == 404  # not yours
+tk = J("post", "/api/support", P1, category="return", subject="Dead", text="It does not turn on", device_id="PR-0A0A0A01").json()
+assert tk["rma_status"] == "requested" and tk["status"] == "open" and "about_tenant" not in tk
+assert J("get", "/api/support", P2).json()["tickets"] == [] and J("post", f"/api/support/{tk['id']}/messages", P2, text="hi").status_code == 404
+AT = lambda **j: J("post", f"/api/admin/tickets/{tk['id']}", BOSS, **j)  # noqa: E731
+assert AT(text="Please send a photo").json()["ticket"]["status"] == "answered"
+assert J("post", f"/api/support/{tk['id']}/messages", P1, text="Here it is").json()["status"] == "open"
+assert AT(rma_status="stolen").status_code == 400 and AT(rma_status="approved").json()["ticket"]["rma_status"] == "approved"
+assert AT(rma_status="replaced", replacement_id="PR-0A0A0A01").status_code == 400
+assert AT(rma_status="replaced", replacement_id="PR-NOPE").status_code == 400
+assert AT(rma_status="replaced", replacement_id="pr-0a0a0a02").status_code == 200
+assert db.inventory("PR-0A0A0A02")["warranty_until"] == inv["warranty_until"] and db.inventory("PR-0A0A0A01")["lost"] == 1
+assert AT(rma_status="received").status_code == 400                                                                    # finished
+assert J("post", f"/api/support/{tk['id']}/close", P1, x=1).json()["status"] == "closed"
+assert "Dead" in json.dumps(J("get", "/api/tenant/export", P1).json()["support"])
+for i in range(db.TICKETS_OPEN_MAX):
+    assert J("post", "/api/support", P2, category="help", text="hello there").status_code == 200
+assert J("post", "/api/support", P2, category="help", text="hello there").status_code == 429
+with db.get_conn() as conn:
+    conn.execute("UPDATE tickets SET status = 'closed' WHERE tenant_id = ?", (me2,))
+
+# reports and suspension
+circ = J("post", "/api/circles", P1, name="Reported Gang", kind="friends").json()
+J("post", "/api/circles/join", P2, code=circ["invite_code"])
+note = c.post(f"/api/vault/upload/{circ['id']}?kind=note&caption=rude%20words", headers=P1).json()
+item = db.vault_list(circ["id"], me1)[0]["id"]
+assert J("post", "/api/support", P1, category="report", text="bad", message_id=999999).status_code == 404
+assert J("post", "/api/support", BOSS, category="report", text="bad", item_id=item).status_code == 404                  # not in that circle
+J("post", "/api/messages", P2, to="Reported Gang", text="a nasty message")
+mid = next(m["id"] for m in J("get", "/api/messages", P1).json()["messages"] if "nasty" in m["text"])
+rp = J("post", "/api/support", P1, category="report", text="This hurts", message_id=mid).json()
+assert "p2@x.in" not in json.dumps(rp)                                                                                   # reporter learns no email
+adm_t = next(t for t in J("get", "/api/admin/tickets", BOSS).json()["tickets"] if t["id"] == rp["id"])
+assert adm_t["about_email"] == "p2@x.in" and "nasty" in adm_t["messages"][0]["text"]
+MOD = lambda **j: J("post", "/api/admin/moderate", BOSS, **j).status_code  # noqa: E731
+assert MOD(tenant_id=me2, on=True, reason="Nasty messages") == 200 and MOD(tenant_id="ten_nope", on=True) == 404
+assert "suspended" in J("post", "/api/circles", P2, name="New one", kind="friends").json()["detail"]
+assert c.post(f"/api/vault/upload/{circ['id']}?kind=note&caption=x", headers=P2).status_code == 403
+assert J("post", "/api/messages", P2, to="Reported Gang", text="again").status_code == 400
+assert any("appeal" in m["text"] and "Nasty" in m["text"] for m in J("get", "/api/messages", P2).json()["messages"])
+assert J("post", "/api/support", P2, category="appeal", text="It was a joke, sorry").status_code == 200                  # can still appeal
+assert MOD(tenant_id=me2, on=False) == 200 and J("post", "/api/messages", P2, to="Reported Gang", text="sorry").status_code == 200
+assert MOD(circle_id=circ["id"], on=True) == 200 and c.post(f"/api/vault/upload/{circ['id']}?kind=note&caption=x", headers=P1).status_code == 403
+assert J("post", "/api/messages", P2, to="Reported Gang", text="x").status_code == 400 and MOD(circle_id=circ["id"], on=False) == 200
+assert MOD(item_id=item, on=True) == 200 and db.vault_list(circ["id"], me1) == []
+assert c.post(f"/api/vault/{item}/restore", headers=P1).status_code == 403 and MOD(item_id=item, on=False) == 200 and db.vault_list(circ["id"], me1)
+
+# diagnostics only while the owner shares them
+pair_dev = J("get", "/api/admin/robots/PR-0A0A0A01/events", BOSS)
+assert pair_dev.status_code == 403 and "owner" in pair_dev.json()["detail"]
+assert J("put", "/api/devices/PR-0A0A0A01/diagnostics", P2, on=True).status_code == 404
+assert J("put", "/api/devices/PR-0A0A0A01/diagnostics", P1, on=True).status_code == 200
+assert J("get", "/api/admin/robots/PR-0A0A0A01/events", BOSS).json()["robot"]["fw_version"]
+J("put", "/api/devices/PR-0A0A0A01/diagnostics", P1, on=False)
+assert J("get", "/api/admin/robots/PR-0A0A0A01/events", BOSS).status_code == 403
+assert "rssi" not in json.dumps(J("get", "/api/admin/robots", BOSS).json())
+
+# rollout: share, pause, three strikes per robot, stops by itself when it goes wrong
+db.RELEASES_DIR = tempfile.mkdtemp()
+assert c.post("/api/admin/firmware?version=5.0.0&rollout=30", content=b"\xe9" + b"x" * 100, headers=BOSS).status_code == 200
+got = {f"R{i}" for i in range(400) if server.ota_offer("1.0.0", f"R{i}")}
+assert 80 < len(got) < 160 and got == {f"R{i}" for i in range(400) if server.ota_offer("1.0.0", f"R{i}")}                # about 30 %, always the same ones
+ROLL = lambda **j: J("put", "/api/admin/firmware/5.0.0", BOSS, **j).status_code  # noqa: E731
+assert ROLL(rollout=101) == 422 and ROLL(rollout=100) == 200 and all(server.ota_offer("1.0.0", f"R{i}") for i in range(50))
+assert ROLL(paused=True) == 200 and server.ota_offer("1.0.0", "R1") is None and ROLL(paused=False) == 200
+for i in range(db.OTA_MAX_FAILS):
+    db.ota_mark("R1", "5.0.0", "downloading"); assert db.ota_seen("R1", "1.0.0") == ""
+assert (server.ota_offer("1.0.0", "R1") or {}).get("version") != "5.0.0" and server.ota_offer("1.0.0", "R2")["version"] == "5.0.0"
+db.ota_mark("R2", "5.0.0", "downloading"); db.ota_seen("R2", "5.0.0"); db.ota_seen("R2", "5.0.0")
+rel = J("get", "/api/admin/firmware", BOSS).json()["releases"][0]
+assert (rel["updated"], rel["failed"], rel["paused"]) == (1, 1, 0)
+assert db.ota_seen("R2", "1.0.0") == ""                                                                                # worked, then rolled back
+db.ota_mark("R3", "5.0.0", "downloading"); assert db.ota_seen("R3", "1.0.0") == "5.0.0"                                 # third robot: paused
+assert J("get", "/api/admin/firmware", BOSS).json()["releases"][0]["paused"] == 1
+
+# AI usage and cost
+usage.TENANT.set(me1)
+with db.get_conn() as conn:
+    conn.execute("DELETE FROM ai_usage")
+llm.stream_reply = REAL_STREAM
+llm.HTTP.post = lambda *a, **k: FakeResp(['data: {"candidates":[{"content":{"parts":[{"text":"Hi."}]}}],"usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":100000}}'])
+assert "".join(llm.stream_reply({"provider": "gemini", "model": "gemini-2.5-flash"}, "s", [])) == "Hi."
+cut = llm.stream_reply({"provider": "gemini", "model": "gemini-2.5-flash"}, "s" * 400, []); next(cut); cut.close()         # reply cut: still counted
+usage.TENANT.set("")
+assert J("put", "/api/admin/ai-rates", BOSS, usd_inr=100, prices={"gemini-2.5-flash": [1, 10]}).status_code == 200
+assert J("put", "/api/admin/ai-rates", BOSS, usd_inr=100, prices={"m": [-1]}).status_code == 400
+rep = J("get", "/api/admin/ai-usage", BOSS).json()
+assert rep["users"][0]["who"] == "p1@x.in" and rep["models"][0]["calls"] == 2 and rep["models"][0]["units_in"] == 2000000 and rep["total_inr"] == 400
+
+# notifications: only real push services, once per message, gone browsers forgotten
+from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
+keys = {"p256dh": push.b64(push._point(ec.generate_private_key(ec.SECP256R1()).public_key())), "auth": push.b64(b"a" * 16)}
+for bad in ("http://fcm.googleapis.com/x", "https://127.0.0.1/x", "https://evil.in/fcm.googleapis.com", "https://fcm.googleapis.com.evil.in/x", "https://fcm.googleapis.com:8443/x", "https://a@fcm.googleapis.com/x"):
+    assert J("post", "/api/push", P1, endpoint=bad, **keys).status_code == 400, bad
+assert J("post", "/api/push", P1, endpoint="https://fcm.googleapis.com/fcm/send/1", p256dh="AA", auth=keys["auth"]).status_code == 400
+assert J("post", "/api/push", P1, endpoint="https://fcm.googleapis.com/fcm/send/1", **keys).status_code == 200
+assert len(J("get", "/api/push", P1).json()["key"]) == 87 and oct(os.stat(push.KEY_FILE).st_mode)[-3:] == "600"
+posts = []
+class PushReply: status_code = 201  # noqa: E701
+push.requests.post = lambda url, **k: posts.append((url, k)) or PushReply
+with db.get_conn() as conn:
+    left = conn.execute("UPDATE messages SET pushed = 1 WHERE pushed = 0").rowcount
+db.add_message(me1, "Sunita", "Dinner at 8", from_tenant=me2)
+db.add_message(me1, "Me", "from my own robot", from_tenant=me1)
+db.add_message(me1, "Sunita", "Happy birthday", from_tenant=me2, deliver_at=int(time.time()) + 3600)
+due = db.take_unpushed()
+assert [m["text"] for m in due] == ["Dinner at 8"], (left, due)
+assert db.take_unpushed() == []
+server.push_messages(due)
+assert len(posts) == 1 and b"Dinner" not in posts[0][1]["data"] and posts[0][1]["headers"]["Authorization"].startswith("vapid t=") and not posts[0][1]["allow_redirects"]
+PushReply.status_code = 410
+assert J("post", "/api/push/test", P1, x=1).json() == {"sent": 0} and db.push_subs(me1) == []
+
+# announcements are public; audit has who, what, failures; health
+assert J("post", "/api/admin/announcements", BOSS, kind="incident", title="Voice is slow", text="We are on it").status_code == 200
+ann = c.get("/api/announcements").json()["announcements"]
+assert ann[0]["title"] == "Voice is slow"
+J("post", "/api/admin/announcements", BOSS, id=ann[0]["id"], kind="incident", title="Voice is slow", text="Fixed", active=False)
+assert c.get("/api/announcements").json()["announcements"] == []
+assert c.post("/api/auth/login", json={"email": "p1@x.in", "password": "wrong-pass"}, headers={"X-Real-IP": "203.0.113.9"}).status_code == 401
+log_ = J("get", "/api/admin/audit", BOSS).json()["audit"]
+assert any(a["action"] == "sign-in failed" and a["ip"] == "203.0.113.9" and not a["ok"] for a in log_)
+assert any(a["actor"] == "boss@x.in" and a["action"] == "POST /moderate" and "Nasty" in a["detail"] and a["ok"] for a in log_)
+assert any(a["action"] == "POST /moderate" and "ten_nope" in a["detail"] and not a["ok"] for a in log_)
+assert any(a["actor"] == "p1@x.in" and a["detail"] == "not an admin" for a in log_)
+assert "wrong-pass" not in json.dumps(log_) and "pw-123456" not in json.dumps(log_)
+assert {h["name"] for h in J("get", "/api/admin/health", BOSS).json()["checks"]} >= {"Disk", "Last backup", "Email"}
 
 print("all security checks passed")

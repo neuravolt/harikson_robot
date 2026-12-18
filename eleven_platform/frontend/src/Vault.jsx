@@ -41,7 +41,7 @@ export function Recorder({ onDone, notify, label = '🎙 Record voice note', dis
     : <button className="btn ghost" disabled={disabled} onClick={start}>{label}</button>
 }
 
-export default function Vault({ circle, req, notify, token, devices, me, onClose }) {
+export default function Vault({ focus, circle, req, notify, token, devices, me, onClose }) {
   const [v, setV] = useState(null)
   const [deleted, setDeleted] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
@@ -54,6 +54,7 @@ export default function Vault({ circle, req, notify, token, devices, me, onClose
   const [capsule, setCapsule] = useState({ text: '', when: '' })
   const manage = it => it.tenant_id === me || ['owner', 'admin'].includes(circle.my_role)
   const cid = circle.id
+  useEffect(() => { if (focus && v) document.getElementById(`memory-${focus}`)?.scrollIntoView({ block: 'center' }) }, [focus, !!v])
 
   const load = () => req(`/api/circles/${cid}/vault?deleted=${deleted}`).then(setV).catch(e => notify(e.message))
   const loadExtras = async () => {
@@ -139,7 +140,7 @@ export default function Vault({ circle, req, notify, token, devices, me, onClose
         <div key={month}>
           <h4 style={{ margin: '18px 0 8px' }}>{month}</h4>
           {list.map(it => (
-            <div className="list-row" key={it.id} style={{ display: 'block', marginBottom: 10, opacity: it.archived ? 0.6 : 1 }}>
+            <div className="list-row" key={it.id} id={`memory-${it.id}`} style={{ display: 'block', marginBottom: 10, opacity: it.archived ? 0.6 : 1, outline: String(it.id) === focus ? '2px solid var(--cyan)' : 'none' }}>
               <div className="between">
                 <span><b>{it.by_name}</b> <span className="muted">· {fmtDay(it.taken_at)}{it.archived ? ' · archived' : ''}</span></span>
                 {it.locked && <span className="badge">🔒 opens {fmtDay(it.unlock_at)}</span>}
@@ -153,7 +154,7 @@ export default function Vault({ circle, req, notify, token, devices, me, onClose
                 </>
               )}
               {deleted ? (
-                manage(it) && <button className="btn" onClick={() => act(`/api/vault/${it.id}/restore`)}>Restore</button>
+                it.removed ? <span className="muted">Removed by support after a report</span> : manage(it) && <button className="btn" onClick={() => act(`/api/vault/${it.id}/restore`)}>Restore</button>
               ) : !it.locked && (
                 <>
                   <div className="row" style={{ gap: 4 }}>
@@ -178,6 +179,8 @@ export default function Vault({ circle, req, notify, token, devices, me, onClose
                       const caption = prompt('Caption', it.caption)
                       if (caption !== null) act(`/api/vault/${it.id}`, 'PUT', { caption })
                     }}>Edit</button>}
+                    <button className="btn ghost" onClick={() => navigator.clipboard.writeText(`${location.origin}/?memory=${cid}.${it.id}`).then(() => notify('Link copied. Only members of this circle can open it.'), () => notify('Could not copy'))}>Copy link</button>
+                    {it.tenant_id !== me && <button className="btn ghost" onClick={() => report(req, notify, { item_id: it.id })}>Report</button>}
                     {manage(it) && <button className="btn ghost" onClick={() => confirm('Delete? You can restore it for 30 days.') && act(`/api/vault/${it.id}`, 'DELETE')}>Delete</button>}
                   </div>
                 </>

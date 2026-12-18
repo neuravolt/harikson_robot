@@ -16,9 +16,11 @@ import os
 import re
 import secrets
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import wave
@@ -34,7 +36,9 @@ import requests
 
 import billing
 import llm
+import push
 import speech
+import usage
 
 import db
 
@@ -796,6 +800,7 @@ async def push_tts_to_device(device_id: str, text: str, gesture: str | None = No
         return False
     ws: WebSocket = entry["ws"]
     state: dict = entry["state"]
+    usage.TENANT.set(state["tenant_id"])
     ten = db.get_tenant_by_id(state["tenant_id"]) or {"tts_voice": "en-IN-NeerjaNeural"}
     turn = (state.get("turn") or 0) + 1000
     state["turn"] = turn
@@ -894,7 +899,7 @@ def message_targets(ten: dict, to: str, from_device: str = "") -> tuple[str, lis
     for d in db.list_devices(tid):
         if d["device_id"] != from_device and match(d["name"]):
             return d["name"], [{"to_tenant": tid, "to_device": d["device_id"], "circle_id": None}]
-    circles = db.my_circles(tid)
+    circles = [c for c in db.my_circles(tid) if not c["suspended"]]
     for c in circles:
         if match(c["name"]) or (want.endswith(" circle") and match(want[:-7])):
             return c["name"], [{"to_tenant": m["tenant_id"], "to_device": None, "circle_id": c["id"]}
@@ -913,6 +918,9 @@ async def send_robot_message(ten: dict, to: str, text: str, from_device: str = "
     name, targets = message_targets(ten, to, from_device)
     if not name:
         return {"ok": False, "say": "I could not find that robot, person or circle. Join a circle in the app first."}
+    own = all(t["to_tenant"] == ten["tenant_id"] for t in targets)
+    if not own and (db.get_tenant_by_id(ten["tenant_id"]) or {}).get("suspended"):
+        return {"ok": False, "say": "Your account cannot send messages to other people right now. See Help in the app."}
     targets = [t for t in targets if not db.is_blocked(ten["tenant_id"], t["to_tenant"])]
     if not targets:
         return {"ok": False, "say": f"I cannot send messages to {name}."}
@@ -977,6 +985,7 @@ def describe_voice_sync(token: str, pcm: bytes, voice: str) -> None:
 
 
 async def send_voice_message(ten: dict, to: str, pcm: bytes, from_device: str = "") -> dict:
+    usage.TENANT.set(ten["tenant_id"])
     token = await asyncio.to_thread(db.save_voice, pcm_to_wav(pcm))
     r = await send_robot_message(ten, to, "Voice message", from_device=from_device, audio=token)
     if r["ok"]:
@@ -1017,6 +1026,7 @@ FACT_PROMPT = ("From these lines a home assistant heard its owner say, list at m
 
 def scan_facts_sync(t: dict) -> int:
     """Suggest memories from new conversations; they wait in the portal until approved."""
+    usage.TENANT.set(t["tenant_id"])
     now = int(time.time())
     rows = db.conversations_since(t["tenant_id"], t["facts_scanned_at"])
     db.mark_facts_scanned(t["tenant_id"], now)
@@ -1067,8 +1077,42 @@ async def run_routine_actions(routine: dict) -> None:
         await push_tts_to_device(did, " ".join(speech_parts) or f"Running routine {routine['name']}.", gesture=gesture, follow_up=False)
 
 
+HEALTH = {"started": time.time(), "tick": 0.0}
+
+
+# ---------- Phone notifications ----------
+def push_to(tenant_id: str | None, title: str, body: str, url: str = "/", urgent: bool = False, tag: str = "") -> int:
+    """Every browser of one account, or of everyone (None). Blocking: run in a thread. Returns how many were accepted."""
+    n = 0
+    for s in db.push_subs(tenant_id):
+        try:
+            code = push.send(s, {"title": title[:80], "body": body[:160], "url": url, "urgent": urgent, "tag": tag}, PORTAL_URL)
+            if code in (404, 410):
+                db.drop_push_sub(s["endpoint"])
+            elif code < 300:
+                n += 1
+            else:
+                log.warning("push refused: %s", code)
+        except Exception as exc:
+            log.warning("push failed: %s", exc)
+    return n
+
+
+def push_messages(rows: list[dict]) -> None:
+    for m in rows:
+        push_to(m["to_tenant"], m["from_name"], m["text"], "/?tab=circle", bool(m["urgent"]), f"msg-{m['id']}")
+
+
+def push_admins(title: str, body: str) -> None:
+    for e in ADMIN_EMAILS:
+        t = db.tenant_by_email(e)
+        if t:
+            push_to(t, title, body, "/?tab=admin")
+
+
 async def automation_loop() -> None:
     while True:
+        HEALTH["tick"] = time.time()
         try:
             now_ts = int(time.time())
             now_dt = datetime.now(IST)
@@ -1104,6 +1148,9 @@ async def automation_loop() -> None:
                     rdict["actions"] = json.loads(rdict.pop("actions_json", "[]"))
                     conn.execute("UPDATE routines SET last_run_date = ? WHERE id = ?", (today, rdict["id"]))
                     asyncio.create_task(run_routine_actions(rdict))
+            due = db.take_unpushed()
+            if due:
+                asyncio.create_task(asyncio.to_thread(push_messages, due))
             if now_ts % 30 < 5:  # waiting messages (quiet hours over, robot idle again)
                 for did in list(ACTIVE_DEVICES):
                     if db.messages_to_announce(did):  # ponytail: one query per online robot every 30 s
@@ -1215,10 +1262,13 @@ def api_register(body: AuthBody):
 
 
 @app.post("/api/auth/login")
-def api_login(body: AuthBody):
+def api_login(body: AuthBody, request: Request):
     ten = db.authenticate_tenant(body.email, body.password)
+    if ten and is_admin(ten):
+        audit(request, ten["email"], "admin signed in")
     if not ten:
         log.warning("login failed for an account")
+        audit(request, body.email.strip().lower(), "sign-in failed", ok=False)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"token": make_jwt(ten["tenant_id"], ten["email"]), "tenant": ten}
 
@@ -1267,11 +1317,12 @@ def send_email(to: str, subject: str, body: str) -> bool:
 
 
 @app.put("/api/tenant/password")
-def api_change_password(body: PasswordChangeBody, ten: dict = Depends(get_current_tenant)):
+def api_change_password(body: PasswordChangeBody, request: Request, ten: dict = Depends(get_current_tenant)):
     if not db.check_password(ten["tenant_id"], body.current):
         raise HTTPException(status_code=400, detail="Current password is wrong")
     db.set_password(ten["tenant_id"], body.new)
     log.info("password changed for account %s", ten["tenant_id"])
+    audit(request, ten["email"], "password changed")
     return {"token": make_jwt(ten["tenant_id"], ten["email"])}  # other sessions are signed out
 
 
@@ -1289,9 +1340,10 @@ async def api_forgot(body: ForgotBody):
 
 
 @app.post("/api/auth/reset")
-def api_reset(body: ResetBody):
+def api_reset(body: ResetBody, request: Request):
     if not db.use_password_reset(body.token, body.new):
         raise HTTPException(status_code=400, detail="This reset link is invalid or expired. Ask for a new one.")
+    audit(request, "", "password reset by email link")
     return {"ok": True}
 
 
@@ -1301,12 +1353,13 @@ def api_export(ten: dict = Depends(get_current_tenant)):
 
 
 @app.delete("/api/tenant")
-async def api_delete_account(body: PasswordBody, ten: dict = Depends(get_current_tenant)):
+async def api_delete_account(body: PasswordBody, request: Request, ten: dict = Depends(get_current_tenant)):
     if not db.check_password(ten["tenant_id"], body.password):
         raise HTTPException(status_code=400, detail="Password is wrong")
     for did in db.delete_tenant(ten["tenant_id"]):
         await drop_robot(did)
     log.warning("account %s deleted by its owner", ten["tenant_id"])
+    audit(request, ten["tenant_id"], "account deleted by its owner")
     return {"ok": True}
 
 
@@ -1314,10 +1367,31 @@ def is_admin(ten: dict) -> bool:
     return ten["email"].lower() in ADMIN_EMAILS
 
 
-def require_admin(ten: dict = Depends(get_current_tenant)) -> dict:
+def caller_ip(request: Request) -> str:
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "")  # set by nginx; the app listens on 127.0.0.1
+
+
+def audit(request: Request | None, actor: str, action: str, detail: str = "", ok: bool = True) -> None:
+    db.add_audit(actor, action, detail, caller_ip(request) if request else "", ok)
+
+
+async def require_admin(request: Request, ten: dict = Depends(get_current_tenant)):
+    """Super admins only. Every change they make is written to the audit log, with what was sent."""
     if not is_admin(ten):
+        await asyncio.to_thread(audit, request, ten["email"], f"{request.method} {request.url.path}", "not an admin", False)
         raise HTTPException(status_code=403, detail="Super admin only")
-    return ten
+    if request.method == "GET":
+        yield ten
+        return
+    detail = request.url.query
+    if request.headers.get("content-type", "").startswith("application/json"):
+        detail = (detail + " " + (await request.body()).decode(errors="replace")).strip()
+    ok = False
+    try:
+        yield ten
+        ok = True
+    finally:
+        await asyncio.to_thread(audit, request, ten["email"], f"{request.method} {request.url.path.removeprefix('/api/admin')}", detail, ok)
 
 
 @app.get("/api/tenant/me")
@@ -1455,6 +1529,7 @@ async def api_vault_upload(cid: str, request: Request, kind: str, caption: str =
                            ten: dict = Depends(get_current_tenant)):
     """Body = the file itself (Content-Type = its type); a note has no body, its text is the caption."""
     require_role(cid, ten)
+    may_post(ten, cid)
     caption = re.sub(r"\s+", " ", caption).strip()[:500 if kind == "note" else 300]
     mime = request.headers.get("content-type", "").split(";")[0].strip().lower()
     data = b"" if kind == "note" else await request.body()
@@ -1511,7 +1586,9 @@ def api_vault_delete(item_id: int, ten: dict = Depends(get_current_tenant)):
 
 @app.post("/api/vault/{item_id}/restore")
 def api_vault_restore(item_id: int, ten: dict = Depends(get_current_tenant)):
-    vault_access(item_id, ten, manage=True)
+    it, _ = vault_access(item_id, ten, manage=True)
+    if it["removed"]:
+        raise HTTPException(status_code=403, detail="Support removed this after a report. You can appeal in Help.")
     db.update_vault_item(item_id, deleted_at=0)
     return {"ok": True}
 
@@ -1523,6 +1600,7 @@ class CommentBody(BaseModel):
 @app.post("/api/vault/{item_id}/comments")
 def api_vault_comment(item_id: int, body: CommentBody, ten: dict = Depends(get_current_tenant)):
     it, _ = vault_access(item_id, ten)
+    may_post(ten, it["circle_id"])
     if it["unlock_at"] > time.time() or it["deleted_at"]:
         raise HTTPException(status_code=400, detail="You cannot comment on this yet")
     db.add_vault_comment(item_id, ten["tenant_id"], ten["owner_name"], body.text.strip())
@@ -1664,6 +1742,7 @@ def api_polls(cid: str, ten: dict = Depends(get_current_tenant)):
 @app.post("/api/circles/{cid}/polls")
 def api_poll_create(cid: str, body: PollBody, ten: dict = Depends(get_current_tenant)):
     require_role(cid, ten)
+    may_post(ten, cid)
     opts = [o.strip()[:80] for o in body.options if o.strip()]
     if len(opts) < 2 or len(set(o.lower() for o in opts)) != len(opts):
         raise HTTPException(status_code=400, detail="Give at least two different options")
@@ -1710,6 +1789,7 @@ def api_scheduled_cancel(mid: int, ten: dict = Depends(get_current_tenant)):
 
 def daily_circle_jobs(now: datetime) -> int:
     """Once a day at 9 am: birthdays and anniversaries, time capsules that opened, vault clean-up."""
+    db.purge_ops()
     sent = 0
     for d in db.dates_on(now.month, now.day):
         c = db.circle_detail(d["circle_id"], d["tenant_id"]) or {}
@@ -1953,8 +2033,12 @@ async def api_admin_robot_lost(device_id: str, body: LostBody, ten: dict = Depen
 
 
 @app.get("/api/admin/robots/{device_id}/events")
-def api_admin_robot_events(device_id: str, _: dict = Depends(require_admin)):
-    return {"events": db.device_events(device_id)}
+def api_admin_robot_events(device_id: str, request: Request, ten: dict = Depends(require_admin)):
+    d = db.diagnostics(device_id)
+    if d and d["diag_until"] < time.time():
+        raise HTTPException(status_code=403, detail="The owner has not shared diagnostics. Ask them to turn it on in Help.")
+    audit(request, ten["email"], "read diagnostics", device_id)
+    return {"events": db.device_events(device_id), "robot": d}
 
 
 @app.get("/api/admin/firmware")
@@ -1963,16 +2047,30 @@ def api_admin_firmware(_: dict = Depends(require_admin)):
 
 
 @app.post("/api/admin/firmware")
-async def api_admin_firmware_upload(request: Request, version: str, ten: dict = Depends(require_admin)):
+async def api_admin_firmware_upload(request: Request, version: str, rollout: int = 100, ten: dict = Depends(require_admin)):
     """Body = the app .bin (Arduino: Sketch -> Export Compiled Binary). Robots on older
     firmware update when idle; a build that cannot reach the server rolls back."""
     data = await request.body()
     try:
-        rel = db.publish_release(data, version)
+        rel = db.publish_release(data, version, min(100, max(0, rollout)))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    await offer_updates()
     log.warning("firmware %s published (%d bytes) by super admin %s", rel["version"], rel["size"], ten["email"])
     return rel
+
+
+class RolloutBody(BaseModel):
+    rollout: int | None = Field(None, ge=0, le=100)
+    paused: bool | None = None
+
+
+@app.put("/api/admin/firmware/{version}")
+async def api_admin_rollout(version: str, body: RolloutBody, _: dict = Depends(require_admin)):
+    if not db.set_release(version, body.rollout, body.paused):
+        raise HTTPException(status_code=404, detail="No such release")
+    await offer_updates()
+    return {"releases": db.list_releases()}
 
 
 class FactoryBody(BaseModel):
@@ -2082,6 +2180,13 @@ def require_role(circle_id: str, ten: dict, *roles: str) -> str:
     return role
 
 
+def may_post(ten: dict, circle_id: str = "") -> None:
+    if ten["suspended"]:
+        raise HTTPException(status_code=403, detail="Your account is suspended from circles. You can appeal in Help.")
+    if circle_id and db.circle_suspended(circle_id):
+        raise HTTPException(status_code=403, detail="This circle is suspended while support looks at a report. Its owner can appeal in Help.")
+
+
 @app.get("/api/circles")
 def api_circles(ten: dict = Depends(get_current_tenant)):
     return {"circles": db.my_circles(ten["tenant_id"]), "blocked": db.blocked_list(ten["tenant_id"])}
@@ -2089,6 +2194,7 @@ def api_circles(ten: dict = Depends(get_current_tenant)):
 
 @app.post("/api/circles")
 def api_circle_create(body: CircleBody, ten: dict = Depends(get_current_tenant)):
+    may_post(ten)
     if len(db.my_circles(ten["tenant_id"])) >= 20:
         raise HTTPException(status_code=400, detail="You can be in at most 20 circles")
     return db.create_circle(ten["tenant_id"], body.name.strip(), body.kind, body.college.strip(), body.batch.strip(), body.grad_year)
@@ -2096,6 +2202,7 @@ def api_circle_create(body: CircleBody, ten: dict = Depends(get_current_tenant))
 
 @app.post("/api/circles/join")
 def api_circle_join(body: JoinBody, ten: dict = Depends(get_current_tenant)):
+    may_post(ten)
     c, why = db.join_circle(ten["tenant_id"], body.code)
     if not c:
         raise HTTPException(status_code=400, detail=why)
@@ -2105,6 +2212,7 @@ def api_circle_join(body: JoinBody, ten: dict = Depends(get_current_tenant)):
 @app.put("/api/circles/{cid}")
 def api_circle_edit(cid: str, body: CircleEditBody, ten: dict = Depends(get_current_tenant)):
     require_role(cid, ten, "owner", "admin")
+    may_post(ten, cid)
     db.update_circle(cid, **body.model_dump())
     return db.circle_detail(cid, ten["tenant_id"])
 
@@ -2236,10 +2344,27 @@ async def robot_register(body: RegisterBody):
     return {"device_token": tok}
 
 
-def ota_offer(fw: str) -> dict | None:
-    """Update message for a robot running `fw`, or None if it is up to date."""
-    rel = db.latest_release()
-    if not rel or db.version_key(rel["version"]) <= db.version_key(fw):
+async def offer_updates() -> None:
+    """Online robots hear about a new or widened release now; the others when they connect."""
+    for did, live in list(ACTIVE_DEVICES.items()):
+        await offer_update(live["ws"], did, (db.diagnostics(did) or {}).get("fw_version", "0.1.0"))
+
+
+async def offer_update(ws: WebSocket, did: str, fw: str) -> None:
+    offer = ota_offer(fw, did)
+    if offer:
+        log.info("offering OTA %s to %s (has %s)", offer["version"], did, fw)
+        db.ota_mark(did, offer["version"], "offered")
+        try:
+            await ws.send_text(json.dumps(offer))
+        except Exception:
+            pass  # gone; it gets the offer at the next connect
+
+
+def ota_offer(fw: str, device_id: str = "") -> dict | None:
+    """Update message for a robot running `fw`, or None if there is none for it."""
+    rel = db.release_for(fw, device_id)
+    if not rel:
         return None
     return {"type": "ota", "version": rel["version"], "size": rel["size"], "sha256": rel["sha256"],
             "path": f"/v1/firmware/{rel['version']}"}
@@ -2251,11 +2376,12 @@ def robot_firmware(version: str, x_device_id: str = Header(""), authorization: s
     tok = authorization.removeprefix("Bearer ").strip()
     if not db.ensure_dev_device(x_device_id, tok):
         raise HTTPException(status_code=401, detail="Robot login required")
-    rel = db.latest_release()
-    if not rel or rel["version"] != version:
+    path = os.path.join(db.RELEASES_DIR, f"{version}.bin")
+    if not any(r["version"] == version and not r["paused"] for r in db.list_releases()) or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="No such release")
+    db.ota_mark(x_device_id, version, "downloading")
     log.info("OTA download %s by %s", version, x_device_id)
-    return FileResponse(os.path.join(db.RELEASES_DIR, f"{version}.bin"), media_type="application/octet-stream")
+    return FileResponse(path, media_type="application/octet-stream")
 
 
 @app.post("/api/devices/pair")
@@ -2603,6 +2729,7 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
 
     who = active_profile(state)
     pid = who["id"] if who else 0
+    usage.TENANT.set(tid)
     if who:
         state["profile_until"] = time.time() + PROFILE_IDLE
     ten["profile"] = who
@@ -2815,10 +2942,13 @@ async def device_ws(ws: WebSocket):
                 await push_alarms(did)
                 if db.messages_to_announce(did):
                     asyncio.get_running_loop().call_later(3, lambda d=did: asyncio.create_task(deliver_messages(d)))
-                offer = ota_offer(str(m.get("fw") or "0.1.0"))
-                if offer:
-                    log.info("offering OTA %s to %s (has %s)", offer["version"], did, m.get("fw"))
-                    await ws.send_text(json.dumps(offer))
+                fw = str(m.get("fw") or "0.1.0")
+                bad = db.ota_seen(did, fw)
+                if bad:
+                    log.error("firmware %s paused: too many robots failed to update", bad)
+                    db.add_audit("system", "firmware paused", f"{bad}: too many robots failed to update", ok=False)
+                    asyncio.create_task(asyncio.to_thread(push_admins, f"Firmware {bad} paused", "Too many robots failed to update."))
+                await offer_update(ws, did, fw)
 
             elif t == "mute" and state["tenant_id"]:  # BOOT button on the robot: keep the app in step
                 db.set_device_audio_state(state["tenant_id"], state["device_id"], muted=bool(m.get("muted")))
@@ -2863,6 +2993,286 @@ async def device_ws(ws: WebSocket):
         if state["device_id"]:
             ACTIVE_DEVICES.pop(state["device_id"], None)
             db.update_device_telemetry(state["device_id"], online=False)
+
+
+# ===================== Help, notifications, support desk =====================
+TICKET_KINDS = ("help", "robot", "billing", "return", "report", "appeal")
+RMA_STATES = ("requested", "approved", "received", "repaired", "replaced", "refused")
+
+
+class TicketBody(BaseModel):
+    category: str
+    subject: str = Field("", max_length=100)
+    text: str = Field(min_length=3, max_length=2000)
+    device_id: str = ""
+    message_id: int = 0  # a report is about one of: inbox message, vault item, circle
+    item_id: int = 0
+    circle_id: str = ""
+
+
+class ReplyBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+def my_ticket(ten: dict, tid: int) -> dict:
+    t = db.tickets(ten["tenant_id"], ticket_id=tid)
+    if not t:
+        raise HTTPException(status_code=404, detail="Not found")
+    return t[0]
+
+
+@app.get("/api/support")
+def api_support(ten: dict = Depends(get_current_tenant)):
+    return {"tickets": db.tickets(ten["tenant_id"])}
+
+
+@app.post("/api/support")
+def api_support_new(body: TicketBody, ten: dict = Depends(get_current_tenant)):
+    if body.category not in TICKET_KINDS:
+        raise HTTPException(status_code=400, detail="Unknown kind of request")
+    text, about = body.text.strip(), {}
+    if body.device_id:
+        require_device(ten, body.device_id)
+        about["device_id"] = body.device_id
+    if body.category == "return" and not body.device_id:
+        raise HTTPException(status_code=400, detail="Choose the robot you want to return")
+    if body.category == "report":
+        # Support sees only what is reported: a copy of that message or caption, never the rest of the circle
+        if body.message_id:
+            m = db.inbox_message(ten["tenant_id"], body.message_id)
+            if not m or not m["from_tenant"] or m["from_tenant"] == ten["tenant_id"]:
+                raise HTTPException(status_code=404, detail="Message not found")
+            about.update(about_tenant=m["from_tenant"], circle_id=m["circle_id"] or "")
+            text += f"\n\nReported message from {m['from_name']}: {m['text']}"
+        elif body.item_id:
+            it, _ = vault_access(body.item_id, ten)
+            about.update(about_tenant=it["tenant_id"], circle_id=it["circle_id"], item_id=it["id"])
+            text += f"\n\nReported {it['kind']} from {it['by_name']}: {it['caption'] or '(no caption)'}"
+        elif body.circle_id:
+            require_role(body.circle_id, ten)
+            about.update(about_tenant=db.circle_owner(body.circle_id), circle_id=body.circle_id)
+        else:
+            raise HTTPException(status_code=400, detail="Use Report on the message, memory or circle")
+    elif body.category == "appeal" and body.circle_id:
+        require_role(body.circle_id, ten, "owner", "admin")
+        about["circle_id"] = body.circle_id
+    tid = db.add_ticket(ten["tenant_id"], body.category, body.subject.strip() or body.category.capitalize(), text, **about)
+    if not tid:
+        raise HTTPException(status_code=429, detail=f"You have {db.TICKETS_OPEN_MAX} open requests. Close one first.")
+    threading.Thread(target=push_admins, args=(f"New {body.category} request", body.subject.strip() or text[:80]), daemon=True).start()
+    return my_ticket(ten, tid)
+
+
+@app.post("/api/support/{tid}/messages")
+def api_support_reply(tid: int, body: ReplyBody, ten: dict = Depends(get_current_tenant)):
+    if len(my_ticket(ten, tid)["messages"]) >= 200:
+        raise HTTPException(status_code=429, detail="This request is too long. Please open a new one.")
+    db.ticket_reply(tid, body.text.strip(), from_support=False)
+    return my_ticket(ten, tid)
+
+
+@app.post("/api/support/{tid}/close")
+def api_support_close(tid: int, ten: dict = Depends(get_current_tenant)):
+    my_ticket(ten, tid)
+    db.update_ticket(tid, status="closed")
+    return my_ticket(ten, tid)
+
+
+class ShareBody(BaseModel):
+    on: bool
+
+
+@app.put("/api/devices/{device_id}/diagnostics")
+def api_share_diagnostics(device_id: str, body: ShareBody, ten: dict = Depends(get_current_tenant)):
+    """Owner lets support read this robot's history, signal and memory for 3 days. Never conversations."""
+    require_device(ten, device_id)
+    until = int(time.time()) + 3 * 86400 if body.on else 0
+    db.set_diagnostics(ten["tenant_id"], device_id, until)
+    return {"diag_until": until}
+
+
+@app.get("/api/announcements")
+def api_announcements():
+    """Also the public status page: needs no sign-in."""
+    return {"announcements": db.announcements()}
+
+
+class PushBody(BaseModel):
+    endpoint: str = Field(max_length=1000)
+    p256dh: str = Field("", max_length=200)
+    auth: str = Field("", max_length=100)
+
+
+@app.get("/api/push")
+def api_push_key(_: dict = Depends(get_current_tenant)):
+    return {"key": push.public_key()}
+
+
+@app.post("/api/push")
+def api_push_on(body: PushBody, ten: dict = Depends(get_current_tenant)):
+    if not push.valid(body.endpoint, body.p256dh, body.auth):
+        raise HTTPException(status_code=400, detail="This browser's notification service is not supported")
+    db.add_push_sub(ten["tenant_id"], body.endpoint, body.p256dh, body.auth)
+    return {"ok": True}
+
+
+@app.post("/api/push/off")
+def api_push_off(body: PushBody, ten: dict = Depends(get_current_tenant)):
+    db.drop_push_sub(body.endpoint, ten["tenant_id"])
+    return {"ok": True}
+
+
+@app.post("/api/push/test")
+def api_push_test(ten: dict = Depends(get_current_tenant)):
+    return {"sent": push_to(ten["tenant_id"], "Harikson", "Notifications work on this phone.", "/")}
+
+
+@app.get("/api/admin/tickets")
+def api_admin_tickets(all: bool = False, _: dict = Depends(require_admin)):
+    rows = db.tickets(open_only=not all)
+    for r in rows:
+        r["robot"] = db.inventory(r["device_id"]) if r["device_id"] else None
+    return {"tickets": rows, "rma_states": RMA_STATES}
+
+
+class AdminTicketBody(BaseModel):
+    text: str = Field("", max_length=2000)
+    status: str | None = Field(None, pattern="^(open|answered|closed)$")
+    rma_status: str | None = None
+    replacement_id: str = ""
+
+
+@app.post("/api/admin/tickets/{tid}")
+async def api_admin_ticket(tid: int, body: AdminTicketBody, _: dict = Depends(require_admin)):
+    """Reply, close, or move a return along. The customer is told each time."""
+    t = (db.tickets(ticket_id=tid) or [None])[0]
+    if not t:
+        raise HTTPException(status_code=404, detail="Not found")
+    say = body.text.strip()
+    if body.rma_status and body.rma_status != t["rma_status"]:
+        if t["category"] != "return" or body.rma_status not in RMA_STATES:
+            raise HTTPException(status_code=400, detail="Not a return, or unknown step")
+        if t["rma_status"] == "replaced":
+            raise HTTPException(status_code=400, detail="This return is already finished")
+        new = ""
+        if body.rma_status == "replaced":
+            new = body.replacement_id.strip().upper()
+            why = db.replace_robot(t["device_id"], new)
+            if why:
+                raise HTTPException(status_code=400, detail=why)
+            await drop_robot(t["device_id"])
+        db.update_ticket(tid, rma_status=body.rma_status, replacement_id=new)
+        say = f"Return of {t['device_id']}: {body.rma_status}{f' by {new}' if new else ''}. {say}".strip()
+    if say:
+        db.ticket_reply(tid, say, from_support=True)
+        asyncio.create_task(asyncio.to_thread(push_to, t["tenant_id"], f"Support: {t['subject']}", say, "/?tab=help", False, f"ticket-{tid}"))
+    if body.status:
+        db.update_ticket(tid, status=body.status)
+    return {"ticket": db.tickets(ticket_id=tid)[0]}
+
+
+class ModerateBody(BaseModel):
+    circle_id: str = ""
+    tenant_id: str = ""
+    item_id: int = 0
+    on: bool = True  # False lifts it
+    reason: str = Field("", max_length=200)
+
+
+@app.post("/api/admin/moderate")
+def api_admin_moderate(body: ModerateBody, ten: dict = Depends(require_admin)):
+    """Suspend a circle or a person from circles, or take one memory out of a vault (its circle can see it in Deleted for 30 days)."""
+    why = f" Reason: {body.reason.strip()}" if body.reason.strip() else ""
+    if body.circle_id:
+        if not db.suspend("circles", body.circle_id, body.on):
+            raise HTTPException(status_code=404, detail="No such circle")
+        to, note = db.circle_owner(body.circle_id), "Your circle was suspended after a report. You can appeal in Help." if body.on else "Your circle is active again."
+    elif body.tenant_id:
+        if body.tenant_id == ten["tenant_id"]:
+            raise HTTPException(status_code=400, detail="You cannot suspend yourself")
+        if not db.suspend("tenants", body.tenant_id, body.on):
+            raise HTTPException(status_code=404, detail="No such account")
+        to, note = body.tenant_id, ("Your account is suspended from circles and messages after a report. Your own robot keeps working. You can appeal in Help."
+                                    if body.on else "Your account can use circles and messages again.")
+    else:
+        it = db.vault_item(body.item_id)
+        if not it:
+            raise HTTPException(status_code=404, detail="No such memory")
+        db.update_vault_item(body.item_id, removed=int(body.on), deleted_at=int(time.time()) if body.on else 0)
+        to, note = it["tenant_id"], "A memory you shared was removed after a report. You can appeal in Help." if body.on else "A memory you shared is back."
+    if to:
+        db.add_message(to, "Harikson", note + why)
+    return {"ok": True}
+
+
+class AnnounceBody(BaseModel):
+    id: int = 0
+    kind: str = Field(pattern="^(news|maintenance|incident)$")
+    title: str = Field(min_length=3, max_length=80)
+    text: str = Field(min_length=3, max_length=500)
+    active: bool = True
+    push: bool = False
+
+
+@app.get("/api/admin/announcements")
+def api_admin_announcements(_: dict = Depends(require_admin)):
+    return {"announcements": db.announcements(active_only=False)}
+
+
+@app.post("/api/admin/announcements")
+async def api_admin_announce(body: AnnounceBody, _: dict = Depends(require_admin)):
+    if not db.save_announcement(body.id, body.kind, body.title.strip(), body.text.strip(), body.active):
+        raise HTTPException(status_code=404, detail="Not found")
+    if body.push:  # ponytail: one after another in a thread; a queue when there are thousands of phones
+        asyncio.create_task(asyncio.to_thread(push_to, None, body.title, body.text, "/", body.kind == "incident"))
+    return {"announcements": db.announcements(active_only=False)}
+
+
+@app.get("/api/admin/ai-usage")
+def api_admin_ai_usage(days: int = 30, _: dict = Depends(require_admin)):
+    return usage.report(min(365, max(1, days)))
+
+
+class RatesBody(BaseModel):
+    usd_inr: float = Field(gt=0, lt=10000)
+    prices: dict[str, list[float]]
+
+
+@app.put("/api/admin/ai-rates")
+def api_admin_ai_rates(body: RatesBody, _: dict = Depends(require_admin)):
+    if len(body.prices) > 100 or any(not 1 <= len(p) <= 2 or min(p) < 0 or len(k) > 100 for k, p in body.prices.items()):
+        raise HTTPException(status_code=400, detail='Each price looks like "model": [in, out] or "stt:deepgram": [per minute]')
+    db.set_setting("ai_rates", body.model_dump())
+    return usage.rates()
+
+
+@app.get("/api/admin/audit")
+def api_admin_audit(q: str = "", _: dict = Depends(require_admin)):
+    return {"audit": db.audit_log(q[:100])}
+
+
+@app.get("/api/admin/health")
+def api_admin_health(_: dict = Depends(require_admin)):
+    disk = shutil.disk_usage(os.path.dirname(os.path.abspath(db.DB_PATH)))
+    folder = os.environ.get("HARIKSON_BACKUP_DIR", "/var/backups/harikson")
+    try:
+        backup = max((e.stat().st_mtime for e in os.scandir(folder)), default=0)
+    except OSError:
+        backup = 0
+    now = time.time()
+    ai = [r for r in db.ai_usage(1)]
+    checks = [
+        ("Server", True, f"up {int((now - HEALTH['started']) // 3600)} h"),
+        ("Scheduler (alarms, messages)", now - HEALTH["tick"] < 60, "running" if now - HEALTH["tick"] < 60 else "not running"),
+        ("Disk", disk.free > 2 * 1024 ** 3 and disk.free / disk.total > 0.05, f"{disk.free / 1024 ** 3:.1f} GB free"),
+        ("Last backup", now - backup < 2 * 86400, datetime.fromtimestamp(backup, IST).strftime("%d %b, %I:%M %p") if backup else "none yet"),
+        ("AI and speech today", sum(r["errors"] for r in ai) * 5 <= sum(r["calls"] for r in ai),
+         f"{sum(r['errors'] for r in ai)} errors in {sum(r['calls'] for r in ai)} calls"),
+        ("AI key", llm.key_set(llm_config()["provider"]) or llm_config()["provider"] == "custom", llm_config()["provider"]),
+        ("Email", bool(os.environ.get("SMTP_HOST")), "set" if os.environ.get("SMTP_HOST") else "SMTP not set: password reset emails are not sent"),
+        ("Phones with notifications", True, str(len(db.push_subs()))),
+    ]
+    return {"checks": [{"name": n, "ok": ok, "info": i} for n, ok, i in checks]}
 
 
 # Serve built React frontend if present

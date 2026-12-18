@@ -1,6 +1,6 @@
 // Harikson portal service worker: makes the app installable and opens it
 // offline (shows the last loaded screens; live data needs the internet).
-const CACHE = 'harikson-v1'
+const CACHE = 'harikson-v2'
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/', '/manifest.json', '/icon-192.png'])))
@@ -47,4 +47,23 @@ self.addEventListener('fetch', (e) => {
         })
     )
   )
+})
+
+// Phone notifications
+self.addEventListener('push', (e) => {
+  let m = {}
+  try { m = e.data.json() } catch { /* show the default */ }
+  e.waitUntil(self.registration.showNotification(m.title || 'Harikson', {
+    body: m.body || '', icon: '/icon-192.png', tag: m.tag || undefined, data: { url: m.url || '/' }, requireInteraction: !!m.urgent,
+  }))
+})
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close()
+  const url = new URL(e.notification.data.url, location.origin)
+  if (url.origin !== location.origin) return
+  e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((all) => {
+    const open = all[0]
+    return open ? open.focus().then((w) => w.navigate(url.href)).catch(() => clients.openWindow(url.href)) : clients.openWindow(url.href)
+  }))
 })

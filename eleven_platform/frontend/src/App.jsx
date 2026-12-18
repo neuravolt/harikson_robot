@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react'
 import Circles from './Circles.jsx'
 import Family from './Family.jsx'
+import Help, { Notifications, pushKeep, pushOff } from './Help.jsx'
+import { AdminAudit, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
 import Billing, { AdminBilling } from './Billing.jsx'
 
 const API = ''
@@ -11,6 +13,7 @@ const Icon = ({ name }) => {
     automation: 'M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
     lists: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
     billing: 'M1 4h22v16H1zM1 10h22',
+    help: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM9.1 9a3 3 0 0 1 5.8 1c0 2-2.9 3-2.9 3M12 17h.01',
     circle: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
     admin: 'M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z',
     mesh: 'M12 3v6M5.6 18l4.2-4.2M18.4 18l-4.2-4.2M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
@@ -26,8 +29,18 @@ const Icon = ({ name }) => {
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('eleven_jwt') || '')
   const [tenant, setTenant] = useState(null)
-  const [tab, setTab] = useState(() => { const q = new URLSearchParams(location.search); return q.get('join') ? 'circle' : q.get('order_id') ? 'billing' : 'devices' })
+  const [tab, setTab] = useState(() => { const q = new URLSearchParams(location.search); return q.get('join') || q.get('memory') ? 'circle' : ['circle', 'help', 'admin', 'billing', 'settings'].includes(q.get('tab')) ? q.get('tab') : q.get('order_id') ? 'billing' : 'devices' })
   const [isAdmin, setIsAdmin] = useState(false)
+  const [diag, setDiag] = useState(null)
+  const [admTab, setAdmTab] = useState('overview')
+  const [news, setNews] = useState([])
+  useEffect(() => {
+    if (!token) return
+    const get = () => fetch('/api/announcements').then(r => r.json()).then(d => setNews(d.announcements || [])).catch(() => {})
+    get(); pushKeep(req)
+    const t = setInterval(get, 300000)
+    return () => clearInterval(t)
+  }, [token])
   const [llmStatus, setLlmStatus] = useState(null)
   const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
   const [llmChecks, setLlmChecks] = useState(null)
@@ -189,7 +202,8 @@ export default function App() {
     }
   }
 
-  function logout() {
+  async function logout() {
+    await pushOff(req)
     localStorage.removeItem('eleven_jwt')
     setToken('')
     setTenant(null)
@@ -203,6 +217,7 @@ export default function App() {
     ['mesh', 'Smart Mesh'],
     ['settings', 'Personalize'],
     ['billing', 'Plan & Billing'],
+    ['help', 'Help'],
     ...(isAdmin ? [['admin', 'Admin']] : []),
   ]
 
@@ -297,6 +312,27 @@ export default function App() {
             <button className="btn ghost" onClick={() => { loadAll(); notify('Synced with server') }}>Sync</button>
           </div>
         </div>
+
+        {tenant?.suspended ? (
+          <div className="notice bad" role="status"><b>Your account is suspended from circles and messages.</b> Your own robot keeps working. <button className="btn ghost" onClick={() => setTab('help')}>Appeal</button></div>
+        ) : null}
+        {news.filter(n => localStorage.getItem(`seen-${n.id}`) !== String(n.updated_at)).map(n => (
+          <div className={`notice ${n.kind === 'incident' ? 'bad' : ''}`} role="status" key={n.id}>
+            <span><b>{n.title}</b> {n.text}</span>
+            <button className="btn ghost" aria-label={`Hide: ${n.title}`} onClick={() => { localStorage.setItem(`seen-${n.id}`, n.updated_at); setNews([...news]) }}>Hide</button>
+          </div>
+        ))}
+        {tab === 'help' && <Help req={req} notify={notify} devices={devices} reload={loadAll} suspended={!!tenant?.suspended} />}
+        {tab === 'admin' && isAdmin && (
+          <div className="row" role="tablist" style={{ marginBottom: 4 }}>
+            {[['overview', 'Overview'], ['support', 'Support'], ['robots', 'Robots'], ['people', 'Users & Money'], ['ai', 'AI'], ['log', 'Log']].map(([k, l]) => (
+              <button key={k} role="tab" aria-selected={admTab === k} className={admTab === k ? 'btn' : 'btn ghost'} onClick={() => setAdmTab(k)}>{l}</button>
+            ))}
+          </div>
+        )}
+        {tab === 'admin' && isAdmin && admTab === 'support' && <AdminDesk req={req} notify={notify} />}
+        {tab === 'admin' && isAdmin && admTab === 'log' && <AdminAudit req={req} notify={notify} />}
+        {tab === 'admin' && isAdmin && admTab === 'ai' && <AdminCost req={req} notify={notify} />}
 
         {tab === 'devices' && (
           <>
@@ -636,6 +672,7 @@ export default function App() {
             </div>
           </div>
         )}
+        {tab === 'settings' && <Notifications req={req} notify={notify} />}
         {tab === 'settings' && <Family req={req} notify={notify} />}
         {tab === 'settings' && (
           <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
@@ -690,7 +727,8 @@ export default function App() {
             </div>
           </div>
         )}
-        {tab === 'admin' && isAdmin && adm.overview && (
+        {tab === 'admin' && isAdmin && admTab === 'overview' && <AdminStatus req={req} notify={notify} />}
+        {tab === 'admin' && isAdmin && admTab === 'overview' && adm.overview && (
           <div className="card" style={{ marginBottom: 18 }}>
             <div className="card-title"><h3>Overview</h3><button className="btn" onClick={loadAdmin}>Refresh</button></div>
             <div className="row" style={{ gap: 28 }}>
@@ -709,7 +747,7 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'admin' && isAdmin && llmStatus && (
+        {tab === 'admin' && isAdmin && admTab === 'ai' && llmStatus && (
           <div className="grid-2">
             <div className="card">
               <div className="card-title"><h3>AI Provider</h3><span className="badge accent">Super Admin · all robots</span></div>
@@ -767,7 +805,7 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'admin' && isAdmin && adm.speech && (
+        {tab === 'admin' && isAdmin && admTab === 'ai' && adm.speech && (
           <div className="card" style={{ marginTop: 18 }}>
             <div className="card-title"><h3>Speech</h3><span className="badge accent">all robots</span></div>
             <p className="muted">Free providers are the default. A paid one that fails falls back to the free one. Owners pick Hindi or English by their voice in Personalize.</p>
@@ -804,18 +842,21 @@ export default function App() {
 
         {tab === 'admin' && isAdmin && (
           <>
-            <div className="card" style={{ marginTop: 18 }}>
+            {admTab === 'robots' && <div className="card" style={{ marginTop: 18 }}>
               <div className="card-title"><h3>Robots</h3><span className="badge accent">{adm.robots.length}</span></div>
               <div style={{ overflowX: 'auto' }}>
                 <table className="admin-table">
-                  <thead><tr><th>ID</th><th>Owner</th><th>Name</th><th>Firmware</th><th>Status</th><th>Last seen</th><th></th></tr></thead>
+                  <thead><tr><th>ID</th><th>Owner</th><th>Name</th><th>Firmware</th><th>Status</th><th>Last seen</th><th>Warranty until</th><th></th></tr></thead>
                   <tbody>{adm.robots.map(r => (
                     <tr key={r.device_id}>
                       <td>{r.device_id}</td><td>{r.owner || (r.registered ? 'not paired' : 'not registered')}</td><td>{r.name || '—'}</td>
                       <td>{r.fw_version || '—'}</td>
                       <td>{r.lost ? <b style={{ color: '#d33' }}>LOST</b> : r.online ? 'online' : 'offline'}</td>
                       <td>{when(r.last_seen)}</td>
-                      <td>{r.made_at !== null && (
+                      <td>{when(r.warranty_until)}</td>
+                      <td><button className="btn ghost" title="Needs the owner's consent" onClick={async () => {
+                        try { setDiag({ id: r.device_id, ...(await req(`/api/admin/robots/${r.device_id}/events`)) }) } catch (e) { notify(e.message) }
+                      }}>Diagnostics</button> {r.made_at !== null && (
                         <button className="btn" onClick={async () => {
                           if (!r.lost && !confirm(`Block ${r.device_id}? It goes offline and cannot be used, reset or paired until unblocked.`)) return
                           try { await req(`/api/admin/robots/${r.device_id}/lost`, { method: 'POST', body: JSON.stringify({ lost: !r.lost }) }) }
@@ -827,34 +868,45 @@ export default function App() {
                   ))}</tbody>
                 </table>
               </div>
-            </div>
+              {diag && (
+                <div className="list-row" style={{ display: 'block', marginTop: 12 }}>
+                  <div className="between"><b>Diagnostics: {diag.id}</b><button className="btn ghost" onClick={() => setDiag(null)}>Close</button></div>
+                  {diag.robot && <div className="muted">Firmware {diag.robot.fw_version} · Wi-Fi {diag.robot.rssi} dBm · free memory {Math.round(diag.robot.heap / 1024)} KB · up {Math.round(diag.robot.uptime / 3600)} h · shared until {when(diag.robot.diag_until)}</div>}
+                  {diag.events.map((e, i) => <div key={i} className="muted">{when(e.at)} · {e.event} {e.detail}</div>)}
+                </div>
+              )}
+            </div>}
 
-            <AdminBilling req={req} notify={notify} token={token} users={adm.users} />
+            {admTab === 'people' && <AdminBilling req={req} notify={notify} token={token} users={adm.users} />}
 
-            <div className="card" style={{ marginTop: 18 }}>
+            {admTab === 'people' && <div className="card" style={{ marginTop: 18 }}>
               <div className="card-title"><h3>Users</h3><span className="badge accent">{adm.users.length}</span></div>
               <div style={{ overflowX: 'auto' }}>
                 <table className="admin-table">
                   <thead><tr><th>Email</th><th>Name</th><th>City</th><th>Robots</th><th>Joined</th><th>Last active</th></tr></thead>
                   <tbody>{adm.users.map(u => (
-                    <tr key={u.tenant_id}><td>{u.email}</td><td>{u.owner_name}</td><td>{u.home_city}</td><td>{u.robots}</td>
+                    <tr key={u.tenant_id}><td>{u.email}</td><td>{u.owner_name}</td><td>{u.home_city}</td><td>{u.robots}{u.suspended ? ' · suspended' : ''}</td>
                       <td>{when(u.created_at)}</td><td>{when(u.last_active)}</td></tr>
                   ))}</tbody>
                 </table>
               </div>
-            </div>
+            </div>}
 
-            <div className="grid-2" style={{ marginTop: 18 }}>
+            {admTab === 'robots' && <div className="grid-2" style={{ marginTop: 18 }}>
               <div className="card">
-                <div className="card-title"><h3>Firmware Update (OTA)</h3><span className="badge accent">all robots</span></div>
-                <p className="muted">Arduino IDE: Sketch → Export Compiled Binary, then pick the app .bin (not "merged"). The version must match FW_VERSION in that build. Robots update when idle and roll back by themselves if the build cannot reach the server.</p>
+                <div className="card-title"><h3>Firmware Update (OTA)</h3></div>
+                <p className="muted">Arduino IDE: Sketch → Export Compiled Binary, then pick the app .bin (not "merged"). The version must match FW_VERSION in that build. Robots update when idle and roll back by themselves if the build cannot reach the server. Start with a small share; an update that fails on 3 robots pauses by itself.</p>
                 <label>App .bin file</label>
                 <input type="file" accept=".bin" onChange={e => setFw({ ...fw, file: e.target.files[0] || null })} />
                 <label>Version</label>
                 <input value={fw.version} placeholder={adm.releases[0] ? `higher than ${adm.releases[0].version}` : '0.2.0'} onChange={e => setFw({ ...fw, version: e.target.value })} />
+                <label>First offer it to</label>
+                <select value={fw.rollout ?? 10} onChange={e => setFw({ ...fw, rollout: Number(e.target.value) })}>
+                  {[5, 10, 25, 50, 100].map(n => <option key={n} value={n}>{n}% of robots</option>)}
+                </select>
                 <button className="btn" style={{ marginTop: 12, width: '100%' }} disabled={!fw.file || !fw.version} onClick={async () => {
-                  if (!confirm(`Publish firmware ${fw.version} to every robot?`)) return
-                  const res = await fetch(`${API}/api/admin/firmware?version=${encodeURIComponent(fw.version)}`, {
+                  if (!confirm(`Publish firmware ${fw.version} to ${fw.rollout ?? 10}% of robots?`)) return
+                  const res = await fetch(`${API}/api/admin/firmware?version=${encodeURIComponent(fw.version)}&rollout=${fw.rollout ?? 10}`, {
                     method: 'POST', body: fw.file,
                     headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` },
                   })
@@ -864,10 +916,7 @@ export default function App() {
                   setFw({ file: null, version: '' })
                   loadAdmin()
                 }}>Publish</button>
-                <table className="admin-table" style={{ marginTop: 14 }}>
-                  <thead><tr><th>Version</th><th>Size</th><th>Published</th></tr></thead>
-                  <tbody>{adm.releases.map(r => <tr key={r.version}><td>{r.version}</td><td>{(r.size / 1048576).toFixed(2)} MB</td><td>{when(r.created_at)}</td></tr>)}</tbody>
-                </table>
+                {adm.releases.map(r => <Rollout key={r.version} r={r} req={req} notify={notify} reload={loadAdmin} />)}
               </div>
 
               <div className="card">
@@ -893,7 +942,7 @@ export default function App() {
                   </div>
                 ))}
               </div>
-            </div>
+            </div>}
           </>
         )}
       </main>

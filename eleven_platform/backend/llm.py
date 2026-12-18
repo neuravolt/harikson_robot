@@ -17,6 +17,8 @@ from typing import Iterator
 import anthropic
 import requests
 
+import usage
+
 PROVIDERS = ("gemini", "claude", "openai", "custom")
 DEFAULT_MODELS = {
     "gemini": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
@@ -64,7 +66,7 @@ def _tool_call(name, raw) -> dict:
     return {"tool": name, "args": raw if isinstance(raw, dict) else {}}
 
 
-def _gemini(model, system, turns, max_tokens, tools=None) -> Iterator:
+def _gemini(model, system, turns, max_tokens, tools, used) -> Iterator:
     contents = [{"role": "model" if t["role"] == "assistant" else "user", "parts": [{"text": t["content"]}]} for t in turns]
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
@@ -79,6 +81,8 @@ def _gemini(model, system, turns, max_tokens, tools=None) -> Iterator:
                    headers={"x-goog-api-key": os.environ.get("GEMINI_API_KEY", "")}) as r:
         r.raise_for_status()
         for chunk in _sse_json(r):
+            if u := chunk.get("usageMetadata"):  # running totals
+                used.update(i=u.get("promptTokenCount") or 0, o=(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0))
             for cand in chunk.get("candidates") or []:
                 for part in (cand.get("content") or {}).get("parts") or []:
                     if isinstance(part.get("text"), str):
@@ -87,7 +91,7 @@ def _gemini(model, system, turns, max_tokens, tools=None) -> Iterator:
                         yield _tool_call(part["functionCall"].get("name", ""), part["functionCall"].get("args") or {})
 
 
-def _claude_stream(model, system, turns, max_tokens, tools=None) -> Iterator:
+def _claude_stream(model, system, turns, max_tokens, tools, used) -> Iterator:
     global _claude
     if _claude is None:
         _claude = anthropic.Anthropic(timeout=anthropic.Timeout(TIMEOUT, connect=4.0), max_retries=1)
@@ -105,6 +109,8 @@ def _claude_stream(model, system, turns, max_tokens, tools=None) -> Iterator:
     with _claude.beta.messages.stream(**kwargs) as stream:
         yield from stream.text_stream
         final = stream.get_final_message()
+    u = final.usage
+    used.update(i=u.input_tokens + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0), o=u.output_tokens)
     if final.stop_reason == "refusal":
         return
     for block in final.content:
@@ -112,10 +118,12 @@ def _claude_stream(model, system, turns, max_tokens, tools=None) -> Iterator:
             yield _tool_call(block.name, block.input)
 
 
-def _openai_compatible(base_url, key, model, system, turns, max_tokens, tools=None) -> Iterator:
+def _openai_compatible(base_url, key, model, system, turns, max_tokens, tools, used) -> Iterator:
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     payload = {"model": model, "stream": True, "max_tokens": max_tokens,
                "messages": [{"role": "system", "content": system}] + turns}
+    if key and base_url.startswith("https://api.openai.com/"):  # a custom server may not know this option
+        payload["stream_options"] = {"include_usage": True}
     if tools:
         payload["tools"] = [{"type": "function", "function": t} for t in tools]
     calls: dict[int, dict] = {}  # tool calls arrive in pieces, by index
@@ -123,6 +131,8 @@ def _openai_compatible(base_url, key, model, system, turns, max_tokens, tools=No
                    stream=True, timeout=(4, TIMEOUT)) as r:
         r.raise_for_status()
         for chunk in _sse_json(r):
+            if u := chunk.get("usage"):
+                used.update(i=u.get("prompt_tokens") or 0, o=u.get("completion_tokens") or 0)
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 if isinstance(delta.get("content"), str):
@@ -138,19 +148,35 @@ def _openai_compatible(base_url, key, model, system, turns, max_tokens, tools=No
 
 def stream_reply(cfg: dict, system: str, turns: list[dict], tools: list[dict] | None = None) -> Iterator:
     """cfg: {"provider", "model", "base_url"}. turns: [{"role": "user"|"assistant", "content"}].
-    tools: [{"name", "description", "parameters": JSON schema}] (same shape for every provider)."""
+    tools: [{"name", "description", "parameters": JSON schema}] (same shape for every provider).
+    Counts what it used, also when the reply is cut short (then estimated at 4 characters per token)."""
+    used, said, failed = {}, 0, False
+    try:
+        for piece in _route(cfg, system, turns, tools, used):
+            said += len(piece) if isinstance(piece, str) else 40
+            yield piece
+    except Exception:
+        failed = True
+        raise
+    finally:
+        heard = len(system) + sum(len(t["content"]) for t in turns) + len(json.dumps(tools or []))
+        usage.record(cfg.get("model") or DEFAULT_MODELS.get(cfg["provider"], "?"),
+                     used.get("i", 0 if failed else heard // 4), used.get("o", said // 4), failed)
+
+
+def _route(cfg, system, turns, tools, used) -> Iterator:
     p, model = cfg["provider"], cfg.get("model") or DEFAULT_MODELS[cfg["provider"]]
     if p == "gemini":
-        return _gemini(model, system, turns, 120, tools)
+        return _gemini(model, system, turns, 120, tools, used)
     if p == "claude":
         # thinking tokens count toward max_tokens; replies stay short via the prompt
-        return _claude_stream(model, system, turns, 1024, tools)
+        return _claude_stream(model, system, turns, 1024, tools, used)
     if p == "openai":
-        return _openai_compatible("https://api.openai.com/v1", os.environ.get("OPENAI_API_KEY", ""), model, system, turns, 120, tools)
+        return _openai_compatible("https://api.openai.com/v1", os.environ.get("OPENAI_API_KEY", ""), model, system, turns, 120, tools, used)
     if p == "custom":
         if not cfg.get("base_url"):
             raise ValueError("custom LLM needs a base URL")
-        return _openai_compatible(cfg["base_url"], os.environ.get("CUSTOM_LLM_API_KEY", ""), model, system, turns, 120, tools)
+        return _openai_compatible(cfg["base_url"], os.environ.get("CUSTOM_LLM_API_KEY", ""), model, system, turns, 120, tools, used)
     raise ValueError(f"unknown provider {p}")
 
 

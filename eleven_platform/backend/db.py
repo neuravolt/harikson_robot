@@ -48,6 +48,9 @@ def get_conn():
         conn.close()
 
 
+WARRANTY = int(os.environ.get("HARIKSON_WARRANTY_DAYS", "365")) * 86400  # from the first pairing
+
+
 def init_db() -> None:
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode = WAL;")  # stored in the file, stays on
@@ -222,6 +225,85 @@ def init_db() -> None:
                 FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE
             );
 
+            -- Help, reports, appeals and returns (RMA) are all tickets
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                category TEXT NOT NULL,                  -- help | robot | billing | return | report | appeal
+                subject TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',     -- open (waits for support) | answered | closed
+                device_id TEXT NOT NULL DEFAULT '',
+                rma_status TEXT NOT NULL DEFAULT '',     -- requested | approved | received | repaired | replaced | refused
+                replacement_id TEXT NOT NULL DEFAULT '',
+                about_tenant TEXT NOT NULL DEFAULT '',   -- report: who, which circle, which vault item
+                circle_id TEXT NOT NULL DEFAULT '',
+                item_id INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_tickets ON tickets(tenant_id, id);
+            CREATE TABLE IF NOT EXISTS ticket_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                from_support INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_ticket_messages ON ticket_messages(ticket_id);
+
+            CREATE TABLE IF NOT EXISTS announcements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,                      -- news | maintenance | incident
+                title TEXT NOT NULL,
+                text TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            -- What admins did, and security events. No foreign key: it outlives the account.
+            CREATE TABLE IF NOT EXISTS audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                ip TEXT NOT NULL DEFAULT '',
+                ok INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_usage (
+                day TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,                 -- '' = the system itself
+                model TEXT NOT NULL,                     -- llm model, or stt:provider / tts:provider
+                calls INTEGER NOT NULL DEFAULT 0,
+                errors INTEGER NOT NULL DEFAULT 0,
+                units_in REAL NOT NULL DEFAULT 0,        -- tokens in | seconds heard | characters spoken
+                units_out REAL NOT NULL DEFAULT 0,       -- tokens out
+                PRIMARY KEY (day, tenant_id, model)
+            );
+
+            CREATE TABLE IF NOT EXISTS push_subs (
+                endpoint TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+
+            -- One row per robot and update: how the rollout goes
+            CREATE TABLE IF NOT EXISTS ota_status (
+                device_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                state TEXT NOT NULL,                     -- offered | downloading | updated | failed
+                fails INTEGER NOT NULL DEFAULT 0,
+                at INTEGER NOT NULL,
+                PRIMARY KEY (device_id, version)
+            );
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -360,22 +442,35 @@ def init_db() -> None:
         )
         # Columns added after a database was first created
         added = {
-            "device_inventory": [("lost", "INTEGER NOT NULL DEFAULT 0")],
+            "device_inventory": [("lost", "INTEGER NOT NULL DEFAULT 0"), ("activated_at", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("warranty_until", "INTEGER NOT NULL DEFAULT 0")],
+            "devices": [("diag_until", "INTEGER NOT NULL DEFAULT 0")],
+            "firmware_releases": [("rollout", "INTEGER NOT NULL DEFAULT 100"), ("paused", "INTEGER NOT NULL DEFAULT 0")],
+            "vault_items": [("removed", "INTEGER NOT NULL DEFAULT 0")],  # by support: members cannot restore it
+            "circles": [("suspended", "INTEGER NOT NULL DEFAULT 0")],
             "memories": [("approved", "INTEGER NOT NULL DEFAULT 1"), ("profile_id", "INTEGER NOT NULL DEFAULT 0")],
             "conversations": [("profile_id", "INTEGER NOT NULL DEFAULT 0")],
             "messages": [("deliver_at", "INTEGER NOT NULL DEFAULT 0"), ("audio", "TEXT NOT NULL DEFAULT ''"),
-                         ("summary", "TEXT NOT NULL DEFAULT ''"), ("urgent", "INTEGER NOT NULL DEFAULT 0")],
+                         ("summary", "TEXT NOT NULL DEFAULT ''"), ("urgent", "INTEGER NOT NULL DEFAULT 0"),
+                         ("pushed", "INTEGER NOT NULL DEFAULT 1")],  # old messages never buzz; add_message writes 0
             "tenants": [("quiet_start", "TEXT NOT NULL DEFAULT ''"), ("quiet_end", "TEXT NOT NULL DEFAULT ''"),
                         ("facts_scanned_at", "INTEGER NOT NULL DEFAULT 0"),
                         ("plan", "TEXT NOT NULL DEFAULT 'free'"), ("plan_until", "INTEGER NOT NULL DEFAULT 0"),
                         ("phone", "TEXT NOT NULL DEFAULT ''"), ("billing_state", "TEXT NOT NULL DEFAULT ''"),
-                        ("away", "INTEGER NOT NULL DEFAULT 0"), ("away_note", "TEXT NOT NULL DEFAULT ''")],
+                        ("away", "INTEGER NOT NULL DEFAULT 0"), ("away_note", "TEXT NOT NULL DEFAULT ''"),
+                        ("suspended", "INTEGER NOT NULL DEFAULT 0")],  # from circles and messages, not from their own robot
         }
         for table, columns in added.items():
             have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             for col, decl in columns:
                 if col not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_push ON messages(deliver_at) WHERE pushed = 0")
+        # Robots paired before activation was recorded
+        conn.execute("UPDATE device_inventory SET activated_at = COALESCE((SELECT MIN(at) FROM device_events e WHERE e.device_id = "
+                     "device_inventory.device_id AND event = 'paired'), created_at) "
+                     "WHERE activated_at = 0 AND device_id IN (SELECT device_id FROM devices)")
+        conn.execute("UPDATE device_inventory SET warranty_until = activated_at + ? WHERE activated_at > 0 AND warranty_until = 0", (WARRANTY,))
         # Replaced by circles / messages (Dec 2026)
         conn.execute("DROP TABLE IF EXISTS circle")
         conn.execute("DROP TABLE IF EXISTS robot_messages")
@@ -504,12 +599,14 @@ def pair_device(tenant_id: str, device_id: str, name: str, pair_code: str) -> di
             if existing["tenant_id"] != tenant_id:
                 for table, col in (("alarms", "device_id"), ("routines", "device_id"), ("mesh_nodes", "gateway_device_id")):
                     conn.execute(f"DELETE FROM {table} WHERE {col} = ? AND tenant_id != ?", (device_id, tenant_id))
-            conn.execute("UPDATE devices SET tenant_id = ?, name = ? WHERE device_id = ?", (tenant_id, name, device_id))
+            conn.execute("UPDATE devices SET tenant_id = ?, name = ?, diag_until = 0 WHERE device_id = ?", (tenant_id, name, device_id))
         else:
             conn.execute(
                 "INSERT INTO devices (device_id, tenant_id, name, device_token) VALUES (?, ?, ?, '')",
                 (device_id, tenant_id, name),
             )
+        conn.execute("UPDATE device_inventory SET activated_at = ?, warranty_until = ? WHERE device_id = ? AND activated_at = 0",
+                     (now, now + WARRANTY, device_id))
         log_event(conn, device_id, "paired")
         return dict(conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone())
 
@@ -601,7 +698,8 @@ def ensure_dev_device(device_id: str, token: str) -> dict | None:
 def list_devices(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT d.*, COALESCE(i.lost, 0) AS lost FROM devices d LEFT JOIN device_inventory i USING (device_id) "
+            "SELECT d.*, COALESCE(i.lost, 0) AS lost, COALESCE(i.warranty_until, 0) AS warranty_until "
+            "FROM devices d LEFT JOIN device_inventory i USING (device_id) "
             "WHERE d.tenant_id = ? ORDER BY d.last_seen DESC",
             (tenant_id,),
         ).fetchall()
@@ -841,7 +939,7 @@ def usage_by_day(days: int = 14) -> list[dict]:
 def admin_users(limit: int = 500) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT t.tenant_id, t.email, t.owner_name, t.home_city, t.created_at, "
+            "SELECT t.tenant_id, t.email, t.owner_name, t.home_city, t.created_at, t.suspended, "
             "(SELECT COUNT(*) FROM devices d WHERE d.tenant_id = t.tenant_id) AS robots, "
             "(SELECT MAX(created_at) FROM conversations c WHERE c.tenant_id = t.tenant_id) AS last_active "
             "FROM tenants t ORDER BY t.created_at DESC LIMIT ?", (limit,)
@@ -853,12 +951,12 @@ def admin_robots(limit: int = 1000) -> list[dict]:
     """Every robot: factory-made ones (inventory) and dev robots that only exist as paired devices."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT i.device_id, i.lost, i.created_at AS made_at, (i.token_hash != '') AS registered, "
-            "d.name, d.fw_version, d.online, d.last_seen, d.rssi, t.email AS owner "
+            "SELECT i.device_id, i.lost, i.created_at AS made_at, (i.token_hash != '') AS registered, i.activated_at, i.warranty_until, "
+            "d.name, d.fw_version, d.online, d.last_seen, d.diag_until, t.email AS owner "
             "FROM device_inventory i LEFT JOIN devices d ON d.device_id = i.device_id "
             "LEFT JOIN tenants t ON t.tenant_id = d.tenant_id "
             "UNION ALL "
-            "SELECT d.device_id, 0, NULL, 1, d.name, d.fw_version, d.online, d.last_seen, d.rssi, t.email "
+            "SELECT d.device_id, 0, NULL, 1, 0, 0, d.name, d.fw_version, d.online, d.last_seen, d.diag_until, t.email "
             "FROM devices d LEFT JOIN tenants t ON t.tenant_id = d.tenant_id "
             "WHERE d.device_id NOT IN (SELECT device_id FROM device_inventory) "
             "ORDER BY device_id LIMIT ?", (limit,)
@@ -878,14 +976,18 @@ def admin_set_lost(device_id: str, lost: bool) -> bool:
 
 def list_releases() -> list[dict]:
     with get_conn() as conn:
-        rows = conn.execute("SELECT version, sha256, size, created_at FROM firmware_releases").fetchall()
+        rows = conn.execute("SELECT version, sha256, size, created_at, rollout, paused, "
+                            "(SELECT COUNT(*) FROM devices d WHERE d.fw_version = r.version) AS running, "
+                            + ", ".join(f"(SELECT COUNT(*) FROM ota_status o WHERE o.version = r.version AND state = '{s}') AS {s}"
+                                        for s in ("offered", "downloading", "updated", "failed"))
+                            + " FROM firmware_releases r").fetchall()
     return sorted((dict(r) for r in rows), key=lambda r: version_key(r["version"]), reverse=True)
 
 
 APP_SLOT_BYTES = 0x600000  # partitions.csv app0/app1
 
 
-def publish_release(data: bytes, version: str) -> dict:
+def publish_release(data: bytes, version: str, rollout: int = 100) -> dict:
     """Check and store an OTA build. Raises ValueError with the reason."""
     version = version.strip()
     if not version_key(version):
@@ -904,6 +1006,7 @@ def publish_release(data: bytes, version: str) -> dict:
     os.replace(tmp, os.path.join(RELEASES_DIR, f"{version}.bin"))
     sha = hashlib.sha256(data).hexdigest()
     add_release(version, sha, len(data))
+    set_release(version, rollout)
     return {"version": version, "sha256": sha, "size": len(data)}
 
 
@@ -1006,6 +1109,7 @@ def set_password(tenant_id: str, password: str) -> None:
     with get_conn() as conn:
         conn.execute("UPDATE tenants SET password_hash = ? WHERE tenant_id = ?", (_hash_password(password), tenant_id))
         conn.execute("DELETE FROM password_resets WHERE tenant_id = ?", (tenant_id,))
+        conn.execute("DELETE FROM push_subs WHERE tenant_id = ?", (tenant_id,))  # a lost phone stops getting messages
 
 
 def check_password(tenant_id: str, password: str) -> bool:
@@ -1078,6 +1182,8 @@ def export_tenant(tenant_id: str) -> dict:
             "mesh_nodes": rows("SELECT * FROM mesh_nodes WHERE tenant_id = ?", tenant_id),
             "circles": rows("SELECT c.name, c.kind, m.role, m.joined_at FROM circle_members m JOIN circles c ON c.id = m.circle_id "
                             "WHERE m.tenant_id = ?", tenant_id),
+            "support": rows("SELECT t.id, t.category, t.subject, t.status, m.from_support, m.text, m.at FROM tickets t "
+                            "JOIN ticket_messages m ON m.ticket_id = t.id WHERE t.tenant_id = ? ORDER BY m.id", tenant_id),
             "messages_received": rows("SELECT from_name, text, summary, urgent, created_at, heard FROM messages WHERE to_tenant = ?", tenant_id),
         }
 
@@ -1259,8 +1365,8 @@ MESSAGE_INBOX_MAX = 200
 def add_message(to_tenant: str, from_name: str, text: str, from_tenant: str | None = None,
                 circle_id: str | None = None, to_device: str | None = None, deliver_at: int = 0, audio: str = "") -> int:
     with get_conn() as conn:
-        cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at, deliver_at, audio) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at, deliver_at, audio, pushed) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                            (to_tenant, to_device, from_tenant, from_name, circle_id, text, int(time.time()), deliver_at, audio))
         conn.execute("DELETE FROM messages WHERE to_tenant = ? AND id NOT IN "
                      "(SELECT id FROM messages WHERE to_tenant = ? ORDER BY id DESC LIMIT ?)", (to_tenant, to_tenant, MESSAGE_INBOX_MAX))
@@ -1271,7 +1377,7 @@ def inbox(tenant_id: str, limit: int = 100) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT m.id, m.from_name, m.text, m.created_at, m.heard, m.circle_id, c.name AS circle_name, m.to_device, "
-            "m.audio != '' AS voice, m.summary, m.urgent "
+            "m.audio != '' AS voice, m.summary, m.urgent, COALESCE(m.from_tenant, m.to_tenant) != m.to_tenant AS from_other "
             "FROM messages m LEFT JOIN circles c ON c.id = m.circle_id WHERE m.to_tenant = ? AND m.deliver_at <= ? "
             "ORDER BY m.id DESC LIMIT ?", (tenant_id, int(time.time()), limit))]
 
@@ -1486,7 +1592,7 @@ def vault_list(circle_id: str, viewer: str, deleted: bool = False) -> list[dict]
 
 
 def update_vault_item(item_id: int, **fields) -> None:
-    allowed = {k: v for k, v in fields.items() if k in ("caption", "archived", "deleted_at", "taken_at") and v is not None}
+    allowed = {k: v for k, v in fields.items() if k in ("caption", "archived", "deleted_at", "taken_at", "removed") and v is not None}
     if allowed:
         with get_conn() as conn:
             conn.execute(f"UPDATE vault_items SET {', '.join(f'{k} = ?' for k in allowed)} WHERE id = ?", (*allowed.values(), item_id))
@@ -1712,3 +1818,239 @@ def delete_profile(tenant_id: str, profile_id: int) -> bool:
         conn.execute("DELETE FROM memories WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
         conn.execute("DELETE FROM conversations WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
         return True
+
+
+# ---------- Firmware rollout ----------
+OTA_MAX_FAILS = 3  # then this robot is left alone for that version
+
+
+def tenant_by_email(email: str) -> str:
+    with get_conn() as conn:
+        r = conn.execute("SELECT tenant_id FROM tenants WHERE email = ?", (email.lower(),)).fetchone()
+    return r["tenant_id"] if r else ""
+
+
+def set_release(version: str, rollout: int | None = None, paused: bool | None = None) -> bool:
+    with get_conn() as conn:
+        return conn.execute("UPDATE firmware_releases SET rollout = COALESCE(?, rollout), paused = COALESCE(?, paused) WHERE version = ?",
+                            (rollout, None if paused is None else int(paused), version)).rowcount == 1
+
+
+def release_for(fw: str, device_id: str = "") -> dict | None:
+    """Newest release this robot may have: not paused, inside the rollout share, not failed too often."""
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT r.*, COALESCE(o.fails, 0) AS fails FROM firmware_releases r LEFT JOIN ota_status o "
+            "ON o.version = r.version AND o.device_id = ? WHERE r.paused = 0", (device_id,))]
+    ok = [r for r in rows if version_key(r["version"]) and version_key(r["version"]) > version_key(fw) and r["fails"] < OTA_MAX_FAILS
+          and int(hashlib.sha256(f"{device_id}/{r['version']}".encode()).hexdigest(), 16) % 100 < r["rollout"]]
+    return max(ok, key=lambda r: version_key(r["version"]), default=None)
+
+
+def ota_mark(device_id: str, version: str, state: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO ota_status (device_id, version, state, at) VALUES (?, ?, ?, ?) "
+                     "ON CONFLICT(device_id, version) DO UPDATE SET state = excluded.state, at = excluded.at", (device_id, version, state, int(time.time())))
+
+
+def ota_seen(device_id: str, fw: str) -> str:
+    """The robot came online running `fw`: did its update work? Returns a version that was just paused for failing, or ""."""
+    now, stop = int(time.time()), ""
+    with get_conn() as conn:
+        conn.execute("UPDATE ota_status SET state = 'updated', at = ? WHERE device_id = ? AND version = ? AND state != 'updated'", (now, device_id, fw))
+        for r in conn.execute("SELECT version FROM ota_status WHERE device_id = ? AND (state = 'downloading' OR state = 'updated' AND version != ?)",
+                              (device_id, fw)).fetchall():
+            v = r["version"]
+            if version_key(v) <= version_key(fw):
+                continue
+            # it fetched (or ran) the newer build and is back on the old one: rolled back, or the download broke
+            conn.execute("UPDATE ota_status SET state = 'failed', fails = fails + 1, at = ? WHERE device_id = ? AND version = ?", (now, device_id, v))
+            log_event(conn, device_id, "update failed", f"{v}, still on {fw}")
+            n = conn.execute("SELECT SUM(state = 'failed') AS bad, SUM(state = 'updated') AS good FROM ota_status WHERE version = ?", (v,)).fetchone()
+            if n["bad"] >= 3 and n["bad"] * 3 >= n["good"] and conn.execute(
+                    "UPDATE firmware_releases SET paused = 1 WHERE version = ? AND paused = 0", (v,)).rowcount:
+                stop = v
+    return stop
+
+
+# ---------- Audit log ----------
+def add_audit(actor: str, action: str, detail: str = "", ip: str = "", ok: bool = True) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO audit (at, actor, action, detail, ip, ok) VALUES (?, ?, ?, ?, ?, ?)",
+                     (int(time.time()), actor[:254], action[:120], detail[:400], ip[:45], int(ok)))
+
+
+def audit_log(q: str = "", limit: int = 200) -> list[dict]:
+    like = f"%{q}%"
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM audit WHERE actor LIKE ? OR action LIKE ? OR detail LIKE ? ORDER BY id DESC LIMIT ?",
+                                              (like, like, like, limit))]
+
+
+def purge_ops() -> None:
+    """Daily: security log one year (with its IP addresses), AI usage two years."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM audit WHERE at < ?", (int(time.time()) - 365 * 86400,))
+        conn.execute("DELETE FROM ai_usage WHERE day < date('now', '-2 years')")
+
+
+# ---------- AI usage ----------
+def add_usage(tenant_id: str, model: str, units_in: float, units_out: float = 0, error: bool = False) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO ai_usage (day, tenant_id, model, calls, errors, units_in, units_out) VALUES (date('now', '+330 minutes'), ?, ?, 1, ?, ?, ?) "
+                     "ON CONFLICT(day, tenant_id, model) DO UPDATE SET calls = calls + 1, errors = errors + excluded.errors, "
+                     "units_in = units_in + excluded.units_in, units_out = units_out + excluded.units_out",
+                     (tenant_id, model, int(error), units_in, units_out))
+
+
+def ai_usage(days: int) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT u.tenant_id, t.email, u.model, SUM(calls) AS calls, SUM(errors) AS errors, SUM(units_in) AS units_in, SUM(units_out) AS units_out "
+            "FROM ai_usage u LEFT JOIN tenants t ON t.tenant_id = u.tenant_id WHERE day > date('now', '+330 minutes', ?) GROUP BY u.tenant_id, u.model",
+            (f"-{int(days)} days",))]
+
+
+# ---------- Support tickets (help, returns, reports, appeals) ----------
+TICKETS_OPEN_MAX = 10
+
+
+def add_ticket(tenant_id: str, category: str, subject: str, text: str, **about) -> int:
+    """0 = too many open ones."""
+    now = int(time.time())
+    with get_conn() as conn:
+        if conn.execute("SELECT COUNT(*) FROM tickets WHERE tenant_id = ? AND status != 'closed'", (tenant_id,)).fetchone()[0] >= TICKETS_OPEN_MAX:
+            return 0
+        tid = conn.execute("INSERT INTO tickets (tenant_id, category, subject, device_id, rma_status, about_tenant, circle_id, item_id, created_at, updated_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (tenant_id, category, subject, about.get("device_id", ""), "requested" if category == "return" else "",
+                            about.get("about_tenant", ""), about.get("circle_id", ""), about.get("item_id", 0), now, now)).lastrowid
+        conn.execute("INSERT INTO ticket_messages (ticket_id, text, at) VALUES (?, ?, ?)", (tid, text, now))
+        return tid
+
+
+def tickets(tenant_id: str = "", open_only: bool = False, ticket_id: int = 0) -> list[dict]:
+    """tenant_id "" = all of them (support). Newest activity first, with the conversation."""
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT k.*, t.email, t.owner_name, a.email AS about_email, c.name AS circle_name, c.suspended AS circle_suspended, a.suspended AS about_suspended "
+            "FROM tickets k JOIN tenants t ON t.tenant_id = k.tenant_id LEFT JOIN tenants a ON a.tenant_id = k.about_tenant "
+            "LEFT JOIN circles c ON c.id = k.circle_id WHERE (? = '' OR k.tenant_id = ?) AND (? = 0 OR k.id = ?) AND (? = 0 OR k.status != 'closed') "
+            "ORDER BY k.updated_at DESC, k.id DESC LIMIT 200", (tenant_id, tenant_id, ticket_id, ticket_id, int(open_only)))]
+        for r in rows:
+            r["messages"] = [dict(m) for m in conn.execute("SELECT from_support, text, at FROM ticket_messages WHERE ticket_id = ? ORDER BY id", (r["id"],))]
+            if tenant_id:  # the customer does not get account ids or the other person's email
+                for k in ("about_tenant", "about_email", "about_suspended", "circle_suspended", "email"):
+                    r.pop(k)
+    return rows
+
+
+def ticket_reply(ticket_id: int, text: str, from_support: bool) -> None:
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute("INSERT INTO ticket_messages (ticket_id, from_support, text, at) VALUES (?, ?, ?, ?)", (ticket_id, int(from_support), text, now))
+        conn.execute("UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?", ("answered" if from_support else "open", now, ticket_id))
+
+
+def update_ticket(ticket_id: int, **fields) -> None:
+    f = {k: v for k, v in fields.items() if k in ("status", "rma_status", "replacement_id") and v is not None}
+    with get_conn() as conn:
+        for k, v in f.items():
+            conn.execute(f"UPDATE tickets SET {k} = ?, updated_at = ? WHERE id = ?", (v, int(time.time()), ticket_id))
+
+
+def replace_robot(old: str, new: str) -> str:
+    """Return finished with another unit: the old one is blocked, the new one keeps its warranty dates. "" or why not."""
+    with get_conn() as conn:
+        a = conn.execute("SELECT * FROM device_inventory WHERE device_id = ?", (old,)).fetchone()
+        b = conn.execute("SELECT * FROM device_inventory WHERE device_id = ?", (new,)).fetchone()
+        if not a or not b or old == new:
+            return "The replacement must be another robot from the inventory"
+        if b["lost"] or b["activated_at"] or conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (new,)).fetchone():
+            return "That robot is blocked or already in use"
+        conn.execute("UPDATE device_inventory SET activated_at = ?, warranty_until = ? WHERE device_id = ?", (a["activated_at"], a["warranty_until"], new))
+        conn.execute("UPDATE device_inventory SET lost = 1, pair_code = '' WHERE device_id = ?", (old,))
+        log_event(conn, old, "replaced", f"by {new}")
+        log_event(conn, new, "replacement", f"for {old}")
+    return ""
+
+
+def inventory(device_id: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT device_id, lost, activated_at, warranty_until FROM device_inventory WHERE device_id = ?", (device_id,)).fetchone()
+    return dict(r) if r else None
+
+
+# ---------- Moderation ----------
+def suspend(table: str, key: str, on: bool) -> bool:
+    col = {"circles": "id", "tenants": "tenant_id"}[table]
+    with get_conn() as conn:
+        return conn.execute(f"UPDATE {table} SET suspended = ? WHERE {col} = ?", (int(on), key)).rowcount == 1
+
+
+def circle_owner(circle_id: str) -> str:
+    with get_conn() as conn:
+        r = conn.execute("SELECT tenant_id FROM circle_members WHERE circle_id = ? AND role = 'owner'", (circle_id,)).fetchone()
+    return r["tenant_id"] if r else ""
+
+
+def circle_suspended(circle_id: str) -> bool:
+    with get_conn() as conn:
+        return bool(conn.execute("SELECT 1 FROM circles WHERE id = ? AND suspended = 1", (circle_id,)).fetchone())
+
+
+# ---------- Announcements ----------
+def announcements(active_only: bool = True) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM announcements WHERE active >= ? ORDER BY id DESC LIMIT 50", (int(active_only),))]
+
+
+def save_announcement(aid: int, kind: str, title: str, text: str, active: bool) -> int:
+    now = int(time.time())
+    with get_conn() as conn:
+        if aid:
+            return aid if conn.execute("UPDATE announcements SET kind = ?, title = ?, text = ?, active = ?, updated_at = ? WHERE id = ?",
+                                       (kind, title, text, int(active), now, aid)).rowcount else 0
+        return conn.execute("INSERT INTO announcements (kind, title, text, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            (kind, title, text, int(active), now, now)).lastrowid
+
+
+# ---------- Phone notifications ----------
+def add_push_sub(tenant_id: str, endpoint: str, p256dh: str, auth: str) -> None:
+    """A browser belongs to whoever signed in on it last. At most 10 per account."""
+    with get_conn() as conn:
+        conn.execute("INSERT OR REPLACE INTO push_subs (endpoint, tenant_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (endpoint, tenant_id, p256dh, auth, int(time.time())))
+        conn.execute("DELETE FROM push_subs WHERE tenant_id = ? AND endpoint NOT IN (SELECT endpoint FROM push_subs WHERE tenant_id = ? "
+                     "ORDER BY created_at DESC, rowid DESC LIMIT 10)", (tenant_id, tenant_id))
+
+
+def drop_push_sub(endpoint: str, tenant_id: str = "") -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM push_subs WHERE endpoint = ? AND (? = '' OR tenant_id = ?)", (endpoint, tenant_id, tenant_id))
+
+
+def push_subs(tenant_id: str | None = None) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM push_subs WHERE ? IS NULL OR tenant_id = ?", (tenant_id, tenant_id))]
+
+
+def take_unpushed() -> list[dict]:
+    """Messages that became due since the last look (a scheduled one counts from its delivery time). Each is returned once."""
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, to_tenant, from_tenant, from_name, text, urgent, heard FROM messages "
+                                              "WHERE pushed = 0 AND deliver_at <= ? ORDER BY id LIMIT 200", (int(time.time()),))]
+        conn.executemany("UPDATE messages SET pushed = 1 WHERE id = ?", [(r["id"],) for r in rows])
+    return [r for r in rows if r["from_tenant"] != r["to_tenant"] and not r["heard"]]
+
+
+def set_diagnostics(tenant_id: str, device_id: str, until: int) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE devices SET diag_until = ? WHERE device_id = ? AND tenant_id = ?", (until, device_id, tenant_id))
+        log_event(conn, device_id, "diagnostics", "shared with support" if until else "sharing stopped")
+
+
+def diagnostics(device_id: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT diag_until, rssi, heap, uptime, fw_version, last_seen, online FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+    return dict(r) if r else None

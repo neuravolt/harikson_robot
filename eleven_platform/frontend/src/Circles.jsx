@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { report } from './Help.jsx'
 import Vault, { Recorder } from './Vault.jsx'
 
 // Circle tab: circles (friends / graduation), invites, roles, and the message inbox.
@@ -20,7 +21,8 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
     try { await req('/api/tenant/away', { method: 'PUT', body: JSON.stringify({ on, note: on ? away : '' }) }); if (!on) setAway(''); notify(on ? 'Away: messages are held' : 'Welcome back'); reload() }
     catch (e) { notify(e.message) }
   }
-  const [open, setOpen] = useState('')
+  const [memory] = useState(() => new URLSearchParams(location.search).get('memory') || '')  // link to one memory: circle.item
+  const [open, setOpen] = useState(memory.split('.')[0])
   const [circles, setCircles] = useState([])
   const [blocked, setBlocked] = useState([])
   const [inbox, setInbox] = useState([])
@@ -135,11 +137,13 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
               if (c.my_role === 'owner' && confirm(`Delete ${c.name} for everyone?`)) act(`/api/circles/${c.id}`, 'DELETE')
               else if (c.my_role !== 'owner' && confirm(`Leave ${c.name}?`)) act(`/api/circles/${c.id}/me`, 'DELETE')
             }}>{c.my_role === 'owner' ? 'Delete' : 'Leave'}</button>
+            {c.my_role !== 'owner' && <button className="btn ghost" onClick={() => report(req, notify, { circle_id: c.id })}>Report</button>}
             {c.my_role === 'owner' && c.members.length > 1 && (
               <button className="btn ghost" onClick={() => confirm('Leave? The longest-standing admin (or member) becomes owner.') && act(`/api/circles/${c.id}/me`, 'DELETE')}>Leave</button>
             )}
           </div>
-          {open === c.id && <Vault circle={c} req={req} notify={notify} token={token} devices={devices} me={me} onClose={() => setOpen('')} />}
+          {!!c.suspended && <p style={{ color: 'var(--rose)' }}>This circle is suspended while support looks at a report. {['owner', 'admin'].includes(c.my_role) && 'You can appeal in Help.'}</p>}
+          {open === c.id && <Vault focus={memory.split('.')[0] === c.id ? memory.split('.')[1] : ''} circle={c} req={req} notify={notify} token={token} devices={devices} me={me} onClose={() => setOpen('')} />}
         </div>
       ))}
 
@@ -191,6 +195,7 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
             </div>
             <div className="row">
               {devices.length > 0 && <button className="btn ghost" onClick={async () => (await act(`/api/messages/${m.id}/remind`, 'POST', { minutes: 60 })) && notify('Your robot will remind you in 1 hour')}>Remind me</button>}
+              {!!m.from_other && <button className="btn ghost" onClick={() => report(req, notify, { message_id: m.id })}>Report</button>}
               <button className="btn ghost" onClick={() => act(`/api/messages/${m.id}`, 'DELETE')}>Delete</button>
             </div>
           </div>

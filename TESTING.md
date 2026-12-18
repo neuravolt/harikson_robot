@@ -162,3 +162,18 @@ Say each after the wake word:
 - [ ] Five wrong PINs → ten minute wait
 - [ ] Child: "Send a message to Sunita" → "ask a parent" until you tick May message; quiet time works
 - [ ] Without a PIN: "Any new messages?" → "Only the owner can do that"
+
+## 15. Help, notifications, admin desk
+
+- [ ] Personalize → Notifications on This Phone → Turn on → a test notification arrives (iPhone: Add to Home Screen first)
+- [ ] A friend sends you a message with the app closed → notification; tapping it opens Circle
+- [ ] Sign out → no more notifications on that phone
+- [ ] Help → ask a question → Admin → Support → reply → the answer and a notification arrive
+- [ ] Help → Return or repair → Admin moves it: approved → received → replaced (old robot blocked, warranty moves)
+- [ ] Report a message → Admin → Support → Suspend → that person cannot message or post, their own robot still works → they appeal → lift it
+- [ ] Vault → Copy link → a member opens that memory; someone outside the circle cannot
+- [ ] Admin → Robots → Diagnostics is refused until the owner taps Help → Share with support
+- [ ] Admin → Overview → publish an incident → banner in every app → End → gone
+- [ ] Admin → AI → cost per user; set the prices from your provider's page
+- [ ] Admin → Log shows what you just did
+- [ ] Firmware: publish to 10% → only some robots get it → raise to 100% → the rest get it at once if online
