@@ -20,8 +20,8 @@ pm2 restart harikson --update-env >/dev/null
 for i in $(seq 1 20); do
   if curl -fs -o /dev/null http://127.0.0.1:8765/; then
     # Through nginx too: portal 200, robot registration refuses a bad secret (401)
-    portal=$(curl -s -o /dev/null -w "%{http_code}" --resolve harikson.neuravolt.in:443:127.0.0.1 https://harikson.neuravolt.in/)
-    reg=$(curl -s -o /dev/null -w "%{http_code}" --resolve harikson.neuravolt.in:443:127.0.0.1 -X POST \
+    portal=$(curl -s -o /dev/null -w "%{http_code}" --resolve harikson.neuravolt.in:443:187.127.148.197 https://harikson.neuravolt.in/)
+    reg=$(curl -s -o /dev/null -w "%{http_code}" --resolve harikson.neuravolt.in:443:187.127.148.197 -X POST \
       -H "Content-Type: application/json" -d '{"device_id":"PR-CI","factory_secret":"x"}' https://harikson.neuravolt.in/v1/register)
     [ "$portal" = 200 ] && [ "$reg" = 401 ] || { echo "live check failed: portal $portal, register $reg" >&2; exit 1; }
     echo "deployed $(git rev-parse --short HEAD): portal $portal, register $reg"
