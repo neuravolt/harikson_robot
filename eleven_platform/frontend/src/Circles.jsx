@@ -1,8 +1,25 @@
 import { useEffect, useState } from 'react'
-import Vault from './Vault.jsx'
+import Vault, { Recorder } from './Vault.jsx'
 
 // Circle tab: circles (friends / graduation), invites, roles, and the message inbox.
-export default function Circles({ req, notify, devices, me, token }) {
+// The recording needs the login token, so it is fetched when asked for
+function Voice({ id, token, notify }) {
+  const [url, setUrl] = useState('')
+  useEffect(() => () => url && URL.revokeObjectURL(url), [url])
+  return url ? <audio src={url} controls autoPlay style={{ width: '100%', marginTop: 6 }} /> : (
+    <button className="btn ghost" style={{ marginTop: 6 }} onClick={async () => {
+      const r = await fetch(`/api/messages/${id}/audio`, { headers: { Authorization: `Bearer ${token}` } })
+      if (r.ok) setUrl(URL.createObjectURL(await r.blob())); else notify('This recording has expired. The text stays.')
+    }}>▶ Play recording</button>
+  )
+}
+
+export default function Circles({ req, notify, devices, me, token, tenant, reload }) {
+  const [away, setAway] = useState(tenant?.away_note || '')
+  const saveAway = async on => {
+    try { await req('/api/tenant/away', { method: 'PUT', body: JSON.stringify({ on, note: on ? away : '' }) }); if (!on) setAway(''); notify(on ? 'Away: messages are held' : 'Welcome back'); reload() }
+    catch (e) { notify(e.message) }
+  }
   const [open, setOpen] = useState('')
   const [circles, setCircles] = useState([])
   const [blocked, setBlocked] = useState([])
@@ -148,16 +165,34 @@ export default function Circles({ req, notify, devices, me, token }) {
             try { const r = await req('/api/messages', { method: 'POST', body: JSON.stringify(msg) }); notify(r.detail); setMsg({ ...msg, text: '' }); load() }
             catch (e) { notify(e.message) }
           }}>Send</button>
+          <Recorder notify={notify} disabled={!msg.to} label="🎙 Send my voice" onDone={async f => {
+            try { const r = await req(`/api/messages/voice?to=${encodeURIComponent(msg.to)}`, { method: 'POST', body: f, headers: { 'Content-Type': f.type } }); notify(r.detail); load() }
+            catch (e) { notify(e.message) }
+          }} />
+        </div>
+        <div className="list-row" style={{ display: 'block', marginTop: 10 }}>
+          <b>Receptionist</b> {!!tenant?.away && <span className="badge accent">Away</span>}
+          <div className="muted">When you are away your robots stay silent, messages wait here, and senders hear your note.</div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <input style={{ flex: 1 }} maxLength={120} placeholder="Note for senders, e.g. back at 6" value={away} onChange={e => setAway(e.target.value)} />
+            <button className="btn" onClick={() => saveAway(true)}>{tenant?.away ? 'Update note' : 'I am away'}</button>
+            {!!tenant?.away && <button className="btn ghost" onClick={() => saveAway(false)}>I am back</button>}
+          </div>
         </div>
         {inbox.length === 0 && <p className="muted" style={{ marginTop: 12 }}>No messages yet.</p>}
         {inbox.map(m => (
           <div className="list-row between" key={m.id} style={{ marginTop: 8, opacity: m.heard ? 0.7 : 1 }}>
             <div>
-              <div>{!m.heard && '● '}<b>{m.from_name}</b>{m.circle_name ? ` · ${m.circle_name}` : ''}</div>
-              <div>{m.text}</div>
+              <div>{!m.heard && '● '}<b>{m.from_name}</b>{m.circle_name ? ` · ${m.circle_name}` : ''} {!!m.urgent && <span className="badge" style={{ color: 'var(--rose)' }}>Urgent</span>}</div>
+              {m.summary && <div><b>{m.summary}</b></div>}
+              <div className={m.summary ? 'muted' : ''}>{m.text}</div>
+              {!!m.voice && <Voice id={m.id} token={token} notify={notify} />}
               <div className="muted">{when(m.created_at)}</div>
             </div>
-            <button className="btn ghost" onClick={() => act(`/api/messages/${m.id}`, 'DELETE')}>Delete</button>
+            <div className="row">
+              {devices.length > 0 && <button className="btn ghost" onClick={async () => (await act(`/api/messages/${m.id}/remind`, 'POST', { minutes: 60 })) && notify('Your robot will remind you in 1 hour')}>Remind me</button>}
+              <button className="btn ghost" onClick={() => act(`/api/messages/${m.id}`, 'DELETE')}>Delete</button>
+            </div>
           </div>
         ))}
       </div>

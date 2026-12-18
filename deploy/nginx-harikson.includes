@@ -36,6 +36,11 @@ location ^~ /api/vault/upload/ {   # Shared Memory Vault: files up to 50 MB
     client_max_body_size 55m;
     proxy_read_timeout 300s;
 }
+location = /api/messages/voice {   # recorded voice messages, up to 2 minutes
+    proxy_pass http://127.0.0.1:8765;
+    include /etc/nginx/proxy_params;
+    client_max_body_size 5m;
+}
 location ^~ /api/ {
     proxy_pass http://127.0.0.1:8765;
     include /etc/nginx/proxy_params;

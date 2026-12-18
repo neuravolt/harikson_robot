@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import Circles from './Circles.jsx'
+import Family from './Family.jsx'
 import Billing, { AdminBilling } from './Billing.jsx'
 
 const API = ''
@@ -513,7 +514,7 @@ export default function App() {
         )}
 
         {tab === 'billing' && <Billing req={req} notify={notify} token={token} />}
-        {tab === 'circle' && <Circles req={req} notify={notify} devices={devices} me={tenant?.tenant_id} token={token} />}
+        {tab === 'circle' && <Circles req={req} notify={notify} devices={devices} me={tenant?.tenant_id} token={token} tenant={tenant} reload={loadAll} />}
 
         {tab === 'mesh' && (
           <div className="grid-2">
@@ -635,6 +636,7 @@ export default function App() {
             </div>
           </div>
         )}
+        {tab === 'settings' && <Family req={req} notify={notify} />}
         {tab === 'settings' && (
           <div className="card" style={{ maxWidth: 560, marginTop: 18 }}>
             <div className="card-title"><h3>Quiet Hours</h3></div>

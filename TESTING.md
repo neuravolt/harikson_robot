@@ -141,3 +141,24 @@ Say each after the wake word:
 - [ ] Add a birthday for today → at 9 am every member's robot announces it
 - [ ] Poll: create, vote, change vote, results in %; others get a "New poll" message
 - [ ] Robot: "Tell our college story" → short story from captions; "Play a memory from College Gang"
+
+## 13. Light theme
+
+- [ ] Sidebar (or Personalize → Account on a phone) → Theme: Light / Dark / Auto; Auto follows the phone
+
+## 14. Voice messages, receptionist, family (two accounts in one circle)
+
+- [ ] Circle → Messages → pick a person → 🎙 Send my voice → their robot plays your real voice
+- [ ] Robot: "Send a voice message to Sunita" → speak, with pauses → pause, say "send" → she gets one recording
+- [ ] Same again, but say "cancel" → nothing is sent
+- [ ] A few seconds later the inbox shows transcript, short summary, and Urgent when it is
+- [ ] "Any new messages?" → short briefing; "Play my messages" → urgent first
+- [ ] "I am going out, back at 6" → sender hears "… is away: back at 6"; robot stays silent
+- [ ] "I am back" → briefing of what came in
+- [ ] Inbox → Remind me → the robot reminds you in 1 hour
+- [ ] Personalize → Family → add yourself as Owner, then an Adult and a Child, each with a PIN
+- [ ] "I am Priya" → PIN → "Remember that …" → "Lock my profile" → the robot no longer knows it
+- [ ] Priya's memory is not in the account's Memory card; Family → Priya → PIN → Open shows it
+- [ ] Five wrong PINs → ten minute wait
+- [ ] Child: "Send a message to Sunita" → "ask a parent" until you tick May message; quiet time works
+- [ ] Without a PIN: "Any new messages?" → "Only the owner can do that"

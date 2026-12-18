@@ -23,7 +23,7 @@ function Media({ item, token, auto }) {
   return <audio src={url} controls autoPlay style={{ width: '100%' }} />
 }
 
-function Recorder({ onDone, notify }) {
+export function Recorder({ onDone, notify, label = '🎙 Record voice note', disabled }) {
   const rec = useRef(null)
   const [on, setOn] = useState(false)
   async function start() {
@@ -38,7 +38,7 @@ function Recorder({ onDone, notify }) {
   }
   return on
     ? <button className="btn danger" onClick={() => { rec.current.stop(); setOn(false) }}>■ Stop recording</button>
-    : <button className="btn ghost" onClick={start}>🎙 Record voice note</button>
+    : <button className="btn ghost" disabled={disabled} onClick={start}>{label}</button>
 }
 
 export default function Vault({ circle, req, notify, token, devices, me, onClose }) {

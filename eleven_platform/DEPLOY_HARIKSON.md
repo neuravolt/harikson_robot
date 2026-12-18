@@ -157,3 +157,10 @@ backups). Up to 50 MB a file (nginx: `/api/vault/upload/` allows 55m), 1 GB per 
 default: set `HARIKSON_VAULT_MB` in `/etc/harikson.env` to change it. Deleted items can be
 restored for 30 days, then the 9 am daily job removes them. That job also announces circle
 birthdays and anniversaries, and time capsules that opened.
+
+## Voice messages and family
+
+Recordings are in `/var/lib/harikson/voice` (2 minutes at most). They are deleted after 90 days
+(`HARIKSON_VOICE_DAYS` changes it); the transcript stays. They are not in the nightly backup, so a
+deleted recording is really gone. nginx allows 5 MB on `/api/messages/voice`.
+Transcripts go to the speech provider and summaries to the AI provider chosen in Admin.

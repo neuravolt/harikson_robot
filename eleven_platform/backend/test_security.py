@@ -625,4 +625,137 @@ assert c.post(f"/api/polls/{pl['id']}/vote", json={"choice": 0}, headers=W).json
 assert c.post(f"/api/polls/{pl['id']}/vote", json={"choice": 0}, headers=X).status_code == 404
 assert c.delete(f"/api/polls/{pl['id']}", headers=W).status_code == 404 and c.delete(f"/api/polls/{pl['id']}", headers=V).status_code == 200
 
+# Recorded voice messages: real sound stored once, transcript + summary + urgency added,
+# only the recipient can play it; away mode holds and tells; recordings expire
+db.VOICE_DIR = tempfile.mkdtemp()
+import subprocess as _sp, numpy as _np  # noqa: E401,E402
+tone = (_np.sin(_np.arange(16000 * 5) * 0.1) * 8000).astype("<i2").tobytes()
+heard = {"text": "Call me back tonight, papa is in hospital"}
+server.stt_sync = lambda pcm, voice="": heard["text"]
+llm.stream_reply = lambda *a, **k: iter(["URGENT\nPapa is in hospital, call back tonight."])
+webm = _sp.run(["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "pipe:0", "-f", "ogg", "pipe:1"], input=tone, capture_output=True).stdout
+assert webm, "ffmpeg missing"
+voice_up = lambda h, to, data: c.post("/api/messages/voice", params={"to": to}, content=data, headers=h)
+evil = b"#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n"
+assert voice_up(V, "Batch 26", evil).status_code == 400 and voice_up(V, "Batch 26", b"").status_code == 413
+assert voice_up(V, "Nobody", webm).status_code == 400
+tV, tW = tid_of(V), tid_of(W)
+db.mark_heard(tW)
+assert voice_up(V, "Batch 26", webm).status_code == 200
+for _ in range(50):
+    vm = c.get("/api/messages", headers=W).json()["messages"][0]
+    if vm["summary"]:
+        break
+    time.sleep(0.05)
+assert vm["voice"] and vm["urgent"] and vm["text"] == heard["text"] and "hospital" in vm["summary"], vm
+r = c.get(f"/api/messages/{vm['id']}/audio", headers=W)
+assert r.status_code == 200 and r.content[:4] == b"RIFF" and len(r.content) > 100000
+assert c.get(f"/api/messages/{vm['id']}/audio", headers=V).status_code == 404   # sender's id space is not the recipient's
+assert c.get(f"/api/messages/{vm['id']}/audio", headers=X).status_code == 404
+assert c.post(f"/api/messages/{vm['id']}/remind", json={}, headers=W).status_code == 404   # no robot yet
+assert c.put("/api/tenant/away", json={"on": True, "note": "back at 6"}, headers=W).status_code == 200
+wname = db.get_tenant_by_id(tW)["owner_name"]
+db.update_circle(cid, name="Batch 26")
+r = c.post("/api/messages", json={"to": "Batch 26", "text": "hi"}, headers=V).json()["detail"]
+assert "is away: back at 6" in r, r
+server.ACTIVE_DEVICES["PR-W"] = {"ws": None, "state": {"tenant_id": tW, "device_id": "PR-W"}}
+assert asyncio.run(server.deliver_messages("PR-W")) == 0            # away: nothing spoken to an empty room
+played, said = [], []
+async def fp(did, text, **k): said.append(text); return True
+async def ff(did, path): played.append(path); return True
+keep = server.push_tts_to_device, server.push_file_to_device
+server.push_tts_to_device, server.push_file_to_device = fp, ff
+assert asyncio.run(server.deliver_messages("PR-W", force=True)) >= 2
+assert said[0].startswith("Urgent voice message from") and len(played) == 1   # urgent first, in the sender's own voice
+server.push_tts_to_device, server.push_file_to_device = keep
+server.ACTIVE_DEVICES.pop("PR-W")
+with db.get_conn() as conn:
+    conn.execute("UPDATE messages SET created_at = created_at - 91 * 86400 WHERE id = ?", (vm["id"],))
+for f in os.listdir(db.VOICE_DIR):
+    os.utime(os.path.join(db.VOICE_DIR, f), (1, 1))
+db.purge_voice()
+assert c.get(f"/api/messages/{vm['id']}/audio", headers=W).status_code == 404 and db.inbox_message(tW, vm["id"])["text"] == heard["text"]
+
+# Whole robot turns: recording over several pauses, PIN, private memory, permissions
+class TurnWS:
+    def __init__(self): self.sent = []
+    async def send_text(self, t): self.sent.append(json.loads(t))
+    async def send_bytes(self, b): pass
+tts_said = []
+async def fake_tts(text, voice=""): tts_said.append(text); return b""
+server.tts_pcm_async = fake_tts
+tws = TurnWS()
+rs = {"device_id": "PR-V", "tenant_id": tV, "turn": 1, "mode": "follow_up", "awaiting_song": False, "volume": 70}
+def turn(text, pcm=tone, reason="silence", mode="follow_up"):
+    heard["text"] = text
+    rs["mode"] = mode
+    n = len(tts_said)
+    asyncio.run(server.process_device_turn(tws, 1, pcm, reason, rs))
+    return tts_said[-1] if len(tts_said) > n else ""
+vten = db.get_tenant_by_id(tV)
+vt = lambda n, a={}: asyncio.run(server.run_tool(tws, rs, {**vten, "profile": server.active_profile(rs)}, n, a))  # noqa: E731
+sent = []
+async def fake_send(ten, to, pcm, from_device=""): sent.append((to, len(pcm))); return {"ok": True, "say": "Message sent."}
+real_send, server.send_voice_message = server.send_voice_message, fake_send
+assert vt("record_message", {"to": "Batch 26"}).startswith("Recording for Batch 26")
+assert turn("part one") == "" and tws.sent[-1]["follow_up"] and turn("part two") == "" and not sent   # pauses do not end it
+assert turn("", b"", "no_speech") == "Message sent." and sent == [("Batch 26", 2 * len(tone))]
+vt("record_message", {"to": "Batch 26"})
+turn("only this"); assert turn("Send.", tone[:64000]) == "Message sent." and sent.pop() == ("Batch 26", len(tone))   # "send" itself is not in it
+vt("record_message", {"to": "Batch 26"})
+assert turn("cancel", tone[:64000]).startswith("Cancelled") and len(sent) == 1 and not rs["recording"]
+server.send_voice_message = real_send
+
+F = lambda m, path, **j: getattr(c, m)(f"/api/family{path}", headers=V, **({"json": j} if j else {}))  # noqa: E731
+assert vt("message_briefing").startswith("You have")                        # no family set up: works as before
+assert F("post", "", name="Papa", role="owner", pin="12").status_code == 422
+ps = F("post", "", name="Papa", role="owner", pin="1234").json()["profiles"]
+assert F("post", "", name="Papa2", role="owner", pin="1234").status_code == 400
+F("post", "", name="Priya", role="adult", pin="5678")
+ps = {p["name"]: p["id"] for p in F("post", "", name="Chintu", role="minor", pin="1111").json()["profiles"]}
+assert "pin_hash" not in json.dumps(F("get", "").json())
+assert "Only the owner" in vt("message_briefing") and "Only the owner" in vt("forget", {"id": 1})
+assert "first say who you are" in vt("send_message", {"to": "Batch 26", "message": "hi"})
+assert "do not have that family member" in vt("switch_profile", {"name": "Ravi"})
+assert "say your PIN" in vt("switch_profile", {"name": "priya"})
+assert "locked" in turn("hello there") and not server.active_profile(rs)
+vt("switch_profile", {"name": "Priya"})
+assert turn("one one one one") == "That PIN is not right."
+vt("switch_profile", {"name": "Priya"})
+assert turn("five six सात aath").startswith("Welcome Priya")
+assert vt("remember", {"fact": "My diary is in the blue box"}).startswith("Okay")
+assert not any("five six" in x["user_text"] for x in db.get_recent_conversations(tV, 50, ps["Priya"]))   # PIN never stored
+db.add_conversation(tV, "PR-V", "secret plan", "ok", "chat", ps["Priya"])
+assert "secret plan" in vt("search_conversations", {"words": "secret"})
+assert "blue box" in server._system_prompt({**vten, "profile": server.active_profile(rs)})
+assert "Only the owner" in vt("play_messages")                              # an adult is not the owner
+assert vt("lock_profile").startswith("Locked")
+assert "could not find" in vt("search_conversations", {"words": "secret"}) and "blue box" not in server._system_prompt(vten)
+everything = json.dumps([c.get("/api/memories", headers=V).json(), c.get("/api/activity", headers=V).json(), db.export_tenant(tV)])
+assert "blue box" not in everything and "secret plan" not in everything     # nor for the account owner in the portal
+mid = db.list_memories(tV, profile_id=ps["Priya"])[-1]["id"]
+assert c.put(f"/api/memories/{mid}", json={"text": "x"}, headers=V).status_code == 404 and c.delete(f"/api/memories/{mid}", headers=V).status_code == 404
+assert F("post", f"/{ps['Priya']}/open", pin="5678").json()["memories"][0]["text"].endswith("blue box")
+assert F("put", f"/{ps['Priya']}", pin="9999").status_code == 403            # the owner cannot reset an adult's PIN
+assert F("put", f"/{ps['Priya']}", pin="9999", old_pin="5678").status_code == 200
+assert c.post(f"/api/family/{ps['Priya']}/open", json={"pin": "9999"}, headers=W).status_code == 404
+for _ in range(5):
+    F("post", f"/{ps['Priya']}/open", pin="0000")
+assert "Too many" in F("post", f"/{ps['Priya']}/open", pin="9999").json()["detail"]   # right PIN, but locked out
+vt("switch_profile", {"name": "Chintu"}); assert turn("1111").startswith("Welcome Chintu")
+assert "a child" in server._system_prompt({**vten, "profile": server.active_profile(rs)})
+hm = db.add_memory(tV, "House Wi-Fi is upstairs")["id"]
+assert "could not find" in vt("forget", {"id": hm})                         # children cannot delete household memories
+assert "ask a parent" in vt("send_message", {"to": "Batch 26", "message": "hi"})
+F("put", f"/{ps['Chintu']}", can_message=True)
+assert "parent" not in vt("send_message", {"to": "Batch 26", "message": "hi"})
+F("put", f"/{ps['Chintu']}", quiet_start="00:00", quiet_end="23:59")
+assert "quiet time" in turn("tell me a story")
+vt("switch_profile", {"name": "Papa"}); assert turn("12 34").startswith("Welcome Papa")
+assert vt("message_briefing").startswith("You have") and vt("set_away", {"on": True, "note": "at work"}).startswith("Okay")
+assert vt("set_away", {"on": False}).startswith("Welcome back! You have")
+rs["profile_until"] = 1
+assert server.active_profile(rs) is None                                    # locks itself
+assert F("delete", f"/{ps['Priya']}").status_code == 200 and not [m for m in db.list_memories(tV, profile_id=ps["Priya"]) if m["profile_id"]]
+
 print("all security checks passed")

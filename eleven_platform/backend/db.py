@@ -145,6 +145,21 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_payments_tenant ON payments(tenant_id);
 
+            -- Family members on one account. profile_id 0 everywhere = the shared household.
+            CREATE TABLE IF NOT EXISTS profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,               -- owner | adult | minor
+                pin_hash TEXT NOT NULL,
+                can_message INTEGER NOT NULL DEFAULT 0,  -- minors: guardian allows messages to Circles
+                quiet_start TEXT NOT NULL DEFAULT '',
+                quiet_end TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_profiles_tenant ON profiles(tenant_id);
+
             -- Shared Memory Vault: files on disk under VAULT_DIR/<circle>/<id>; rows stay when the uploader leaves
             CREATE TABLE IF NOT EXISTS vault_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -346,12 +361,15 @@ def init_db() -> None:
         # Columns added after a database was first created
         added = {
             "device_inventory": [("lost", "INTEGER NOT NULL DEFAULT 0")],
-            "memories": [("approved", "INTEGER NOT NULL DEFAULT 1")],
-            "messages": [("deliver_at", "INTEGER NOT NULL DEFAULT 0")],
+            "memories": [("approved", "INTEGER NOT NULL DEFAULT 1"), ("profile_id", "INTEGER NOT NULL DEFAULT 0")],
+            "conversations": [("profile_id", "INTEGER NOT NULL DEFAULT 0")],
+            "messages": [("deliver_at", "INTEGER NOT NULL DEFAULT 0"), ("audio", "TEXT NOT NULL DEFAULT ''"),
+                         ("summary", "TEXT NOT NULL DEFAULT ''"), ("urgent", "INTEGER NOT NULL DEFAULT 0")],
             "tenants": [("quiet_start", "TEXT NOT NULL DEFAULT ''"), ("quiet_end", "TEXT NOT NULL DEFAULT ''"),
                         ("facts_scanned_at", "INTEGER NOT NULL DEFAULT 0"),
                         ("plan", "TEXT NOT NULL DEFAULT 'free'"), ("plan_until", "INTEGER NOT NULL DEFAULT 0"),
-                        ("phone", "TEXT NOT NULL DEFAULT ''"), ("billing_state", "TEXT NOT NULL DEFAULT ''")],
+                        ("phone", "TEXT NOT NULL DEFAULT ''"), ("billing_state", "TEXT NOT NULL DEFAULT ''"),
+                        ("away", "INTEGER NOT NULL DEFAULT 0"), ("away_note", "TEXT NOT NULL DEFAULT ''")],
         }
         for table, columns in added.items():
             have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -623,19 +641,25 @@ def set_device_audio_state(tenant_id: str, device_id: str, volume: int | None = 
         return dict(row) if row else None
 
 
-def add_conversation(tenant_id: str, device_id: str, user_text: str, reply_text: str, intent: str = "chat") -> None:
+def add_conversation(tenant_id: str, device_id: str, user_text: str, reply_text: str, intent: str = "chat", profile_id: int = 0) -> None:
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO conversations (tenant_id, device_id, user_text, reply_text, intent, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (tenant_id, device_id, user_text, reply_text, intent, int(time.time())),
+            "INSERT INTO conversations (tenant_id, device_id, user_text, reply_text, intent, created_at, profile_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tenant_id, device_id, user_text, reply_text, intent, int(time.time()), profile_id),
         )
 
 
-def get_recent_conversations(tenant_id: str, limit: int = 10) -> list[dict]:
+# What the account owner may see in the portal: everything except other adults' private things
+NOT_PRIVATE = " AND profile_id NOT IN (SELECT id FROM profiles WHERE role = 'adult')"
+
+
+def get_recent_conversations(tenant_id: str, limit: int = 10, profile_id: int | None = None) -> list[dict]:
+    """One profile's chat (0 = household), or None for the portal view."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM conversations WHERE tenant_id = ? ORDER BY id DESC LIMIT ?",
-            (tenant_id, limit),
+            "SELECT * FROM conversations WHERE tenant_id = ?"
+            + (NOT_PRIVATE if profile_id is None else " AND profile_id = ?") + " ORDER BY id DESC LIMIT ?",
+            (tenant_id, limit) if profile_id is None else (tenant_id, profile_id, limit),
         ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
@@ -887,40 +911,52 @@ def publish_release(data: bytes, version: str) -> dict:
 MEMORY_MAX = 50
 
 
-def list_memories(tenant_id: str, approved_only: bool = True) -> list[dict]:
+def list_memories(tenant_id: str, approved_only: bool = True, profile_id: int = 0) -> list[dict]:
+    """What a speaker may use: household memories plus that profile's own."""
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT id, text, approved, created_at FROM memories WHERE tenant_id = ? "
-            + ("AND approved = 1 " if approved_only else "") + "ORDER BY id", (tenant_id,))]
+            "SELECT id, text, approved, created_at, profile_id FROM memories WHERE tenant_id = ? AND profile_id IN (0, ?) "
+            + ("AND approved = 1 " if approved_only else "") + "ORDER BY id", (tenant_id, profile_id))]
 
 
-def add_memory(tenant_id: str, text: str, approved: bool = True) -> dict | None:
-    """None when full (suggestions count too) or already known."""
+def portal_memories(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
-        if conn.execute("SELECT 1 FROM memories WHERE tenant_id = ? AND lower(text) = lower(?)", (tenant_id, text)).fetchone():
+        return [dict(r) for r in conn.execute(
+            "SELECT id, text, approved, created_at, profile_id FROM memories WHERE tenant_id = ?" + NOT_PRIVATE + " ORDER BY id", (tenant_id,))]
+
+
+def add_memory(tenant_id: str, text: str, approved: bool = True, profile_id: int = 0) -> dict | None:
+    """None when full (suggestions count too) or already known. The limit is per person."""
+    with get_conn() as conn:
+        if conn.execute("SELECT 1 FROM memories WHERE tenant_id = ? AND profile_id = ? AND lower(text) = lower(?)",
+                        (tenant_id, profile_id, text)).fetchone():
             return None
-        if conn.execute("SELECT COUNT(*) FROM memories WHERE tenant_id = ?", (tenant_id,)).fetchone()[0] >= MEMORY_MAX:
+        if conn.execute("SELECT COUNT(*) FROM memories WHERE tenant_id = ? AND profile_id = ?",
+                        (tenant_id, profile_id)).fetchone()[0] >= MEMORY_MAX:
             return None
-        cur = conn.execute("INSERT INTO memories (tenant_id, text, approved, created_at) VALUES (?, ?, ?, ?)",
-                           (tenant_id, text, int(approved), int(time.time())))
+        cur = conn.execute("INSERT INTO memories (tenant_id, text, approved, created_at, profile_id) VALUES (?, ?, ?, ?, ?)",
+                           (tenant_id, text, int(approved), int(time.time()), profile_id))
         return {"id": cur.lastrowid, "text": text, "approved": int(approved)}
 
 
 def update_memory(tenant_id: str, memory_id: int, text: str | None = None, approved: bool | None = None) -> bool:
+    """From the portal: never another adult's private memory."""
     with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM memories WHERE id = ? AND tenant_id = ?" + NOT_PRIVATE, (memory_id, tenant_id)).fetchone():
+            return False
         if text is not None:
-            conn.execute("UPDATE memories SET text = ? WHERE id = ? AND tenant_id = ?", (text, memory_id, tenant_id))
+            conn.execute("UPDATE memories SET text = ? WHERE id = ?", (text, memory_id))
         if approved is not None:
-            conn.execute("UPDATE memories SET approved = ? WHERE id = ? AND tenant_id = ?", (int(approved), memory_id, tenant_id))
-        return conn.execute("SELECT 1 FROM memories WHERE id = ? AND tenant_id = ?", (memory_id, tenant_id)).fetchone() is not None
+            conn.execute("UPDATE memories SET approved = ? WHERE id = ?", (int(approved), memory_id))
+        return True
 
 
-def search_conversations(tenant_id: str, words: list[str], limit: int = 3) -> list[dict]:
+def search_conversations(tenant_id: str, words: list[str], limit: int = 3, profile_id: int = 0) -> list[dict]:
     """Newest turns containing all the words."""
     if not words:
         return []
-    q = "SELECT user_text, reply_text, created_at FROM conversations WHERE tenant_id = ?"
-    args: list = [tenant_id]
+    q = "SELECT user_text, reply_text, created_at FROM conversations WHERE tenant_id = ? AND profile_id = ?"
+    args: list = [tenant_id, profile_id]
     for w in words[:5]:
         q += " AND (user_text LIKE ? OR reply_text LIKE ?)"
         args += [f"%{w}%", f"%{w}%"]
@@ -933,7 +969,7 @@ def tenants_to_scan(limit: int = 20) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT t.tenant_id, t.owner_name, t.facts_scanned_at FROM tenants t WHERE EXISTS "
-            "(SELECT 1 FROM conversations c WHERE c.tenant_id = t.tenant_id AND c.created_at > t.facts_scanned_at) "
+            "(SELECT 1 FROM conversations c WHERE c.tenant_id = t.tenant_id AND c.profile_id = 0 AND c.created_at > t.facts_scanned_at) "
             "LIMIT ?", (limit,))]
 
 
@@ -941,7 +977,7 @@ def conversations_since(tenant_id: str, since: int, limit: int = 40) -> list[dic
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT user_text, reply_text, created_at FROM conversations WHERE tenant_id = ? AND created_at > ? "
-            "AND intent = 'chat' ORDER BY id DESC LIMIT ?", (tenant_id, since, limit))]
+            "AND profile_id = 0 AND intent = 'chat' ORDER BY id DESC LIMIT ?", (tenant_id, since, limit))]
 
 
 def mark_facts_scanned(tenant_id: str, at: int) -> None:
@@ -949,9 +985,13 @@ def mark_facts_scanned(tenant_id: str, at: int) -> None:
         conn.execute("UPDATE tenants SET facts_scanned_at = ? WHERE tenant_id = ?", (at, tenant_id))
 
 
-def delete_memory(tenant_id: str, memory_id: int) -> bool:
+def delete_memory(tenant_id: str, memory_id: int, profile_id: int | None = None, household: bool = True) -> bool:
+    """By voice: the speaker's own (profile_id), and household ones if allowed; from the portal (None): not another adult's."""
     with get_conn() as conn:
-        return conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ?", (memory_id, tenant_id)).rowcount == 1
+        if profile_id is None:
+            return conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ?" + NOT_PRIVATE, (memory_id, tenant_id)).rowcount == 1
+        return conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ? AND profile_id IN (?, ?)",
+                            (memory_id, tenant_id, profile_id, 0 if household else profile_id)).rowcount == 1
 
 
 # ---------- Account: password, reset, delete, export ----------
@@ -1026,18 +1066,19 @@ def export_tenant(tenant_id: str) -> dict:
             "account": account[0] if account else None,
             "robots": rows("SELECT device_id, name, fw_version, volume, muted, last_seen FROM devices WHERE tenant_id = ?", tenant_id),
             "conversations": rows("SELECT device_id, user_text, reply_text, intent, created_at FROM conversations "
-                                  "WHERE tenant_id = ? ORDER BY id", tenant_id),
+                                  "WHERE tenant_id = ?" + NOT_PRIVATE + " ORDER BY id", tenant_id),
             "alarms": rows("SELECT device_id, kind, label, trigger_at, repeat_daily, enabled, fired FROM alarms WHERE tenant_id = ?", tenant_id),
             "routines": rows("SELECT * FROM routines WHERE tenant_id = ?", tenant_id),
             "lists": rows("SELECT list_name, text, created_at FROM list_items WHERE tenant_id = ?", tenant_id),
-            "memories": rows("SELECT text, approved, created_at FROM memories WHERE tenant_id = ?", tenant_id),
+            "memories": rows("SELECT text, approved, created_at FROM memories WHERE tenant_id = ?" + NOT_PRIVATE, tenant_id),
+            "family": rows("SELECT name, role, created_at FROM profiles WHERE tenant_id = ?", tenant_id),
             "payments": rows("SELECT order_id, plan_name, amount, status, invoice_no, created_at, paid_at FROM payments "
                              "WHERE tenant_id = ?", tenant_id),
             "smart_devices": rows("SELECT * FROM smart_devices WHERE tenant_id = ?", tenant_id),
             "mesh_nodes": rows("SELECT * FROM mesh_nodes WHERE tenant_id = ?", tenant_id),
             "circles": rows("SELECT c.name, c.kind, m.role, m.joined_at FROM circle_members m JOIN circles c ON c.id = m.circle_id "
                             "WHERE m.tenant_id = ?", tenant_id),
-            "messages_received": rows("SELECT from_name, text, created_at, heard FROM messages WHERE to_tenant = ?", tenant_id),
+            "messages_received": rows("SELECT from_name, text, summary, urgent, created_at, heard FROM messages WHERE to_tenant = ?", tenant_id),
         }
 
 
@@ -1216,11 +1257,11 @@ MESSAGE_INBOX_MAX = 200
 
 
 def add_message(to_tenant: str, from_name: str, text: str, from_tenant: str | None = None,
-                circle_id: str | None = None, to_device: str | None = None, deliver_at: int = 0) -> int:
+                circle_id: str | None = None, to_device: str | None = None, deliver_at: int = 0, audio: str = "") -> int:
     with get_conn() as conn:
-        cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at, deliver_at) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (to_tenant, to_device, from_tenant, from_name, circle_id, text, int(time.time()), deliver_at))
+        cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at, deliver_at, audio) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (to_tenant, to_device, from_tenant, from_name, circle_id, text, int(time.time()), deliver_at, audio))
         conn.execute("DELETE FROM messages WHERE to_tenant = ? AND id NOT IN "
                      "(SELECT id FROM messages WHERE to_tenant = ? ORDER BY id DESC LIMIT ?)", (to_tenant, to_tenant, MESSAGE_INBOX_MAX))
         return cur.lastrowid
@@ -1229,7 +1270,8 @@ def add_message(to_tenant: str, from_name: str, text: str, from_tenant: str | No
 def inbox(tenant_id: str, limit: int = 100) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT m.id, m.from_name, m.text, m.created_at, m.heard, m.circle_id, c.name AS circle_name, m.to_device "
+            "SELECT m.id, m.from_name, m.text, m.created_at, m.heard, m.circle_id, c.name AS circle_name, m.to_device, "
+            "m.audio != '' AS voice, m.summary, m.urgent "
             "FROM messages m LEFT JOIN circles c ON c.id = m.circle_id WHERE m.to_tenant = ? AND m.deliver_at <= ? "
             "ORDER BY m.id DESC LIMIT ?", (tenant_id, int(time.time()), limit))]
 
@@ -1246,12 +1288,12 @@ def messages_to_announce(device_id: str) -> list[dict]:
             "WHERE m.to_tenant = ? AND m.heard = 0 AND m.deliver_at <= ? AND ("
             "  m.to_device = ? OR (m.to_device IS NULL AND m.circle_id IS NULL) OR "
             "  (m.circle_id IS NOT NULL AND COALESCE(cm.muted, 0) = 0 AND (cm.device_id IS NULL OR cm.device_id = ?))"
-            ") ORDER BY m.id", (dev["tenant_id"], int(time.time()), device_id, device_id))]
+            ") ORDER BY m.urgent DESC, m.id", (dev["tenant_id"], int(time.time()), device_id, device_id))]
 
 
 def unheard_messages(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM messages WHERE to_tenant = ? AND heard = 0 AND deliver_at <= ? ORDER BY id",
+        return [dict(r) for r in conn.execute("SELECT * FROM messages WHERE to_tenant = ? AND heard = 0 AND deliver_at <= ? ORDER BY urgent DESC, id",
                                               (tenant_id, int(time.time())))]
 
 
@@ -1571,3 +1613,102 @@ def cancel_scheduled(tenant_id: str, message_id: int) -> int:
             return 0
         return conn.execute("DELETE FROM messages WHERE from_tenant = ? AND text = ? AND deliver_at = ? AND circle_id IS ?",
                             (tenant_id, m["text"], m["deliver_at"], m["circle_id"])).rowcount
+
+
+# ---------- Recorded voice messages (one file per recording, shared by its recipients) ----------
+VOICE_DIR = os.environ.get("HARIKSON_VOICE_DIR") or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "voice")
+VOICE_KEEP_DAYS = int(os.environ.get("HARIKSON_VOICE_DAYS", "90"))
+
+
+def save_voice(wav: bytes) -> str:
+    os.makedirs(VOICE_DIR, mode=0o700, exist_ok=True)
+    token = secrets.token_hex(16)
+    with open(voice_path(token), "wb") as f:
+        f.write(wav)
+    return token
+
+
+def voice_path(token: str) -> str:
+    return os.path.join(VOICE_DIR, token + ".wav")
+
+
+def describe_voice(token: str, text: str, summary: str, urgent: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE messages SET text = ?, summary = ?, urgent = ? WHERE audio = ?", (text, summary, int(urgent), token))
+
+
+def inbox_message(tenant_id: str, message_id: int) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM messages WHERE id = ? AND to_tenant = ? AND deliver_at <= ?",
+                         (message_id, tenant_id, int(time.time()))).fetchone()
+    return dict(r) if r else None
+
+
+def purge_voice() -> int:
+    """Recordings older than VOICE_KEEP_DAYS go (the transcript stays), and files no message uses any more."""
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("UPDATE messages SET audio = '' WHERE audio != '' AND MAX(created_at, deliver_at) < ?", (int(now) - VOICE_KEEP_DAYS * 86400,))
+        used = {r["audio"] + ".wav" for r in conn.execute("SELECT DISTINCT audio FROM messages WHERE audio != ''")}
+    gone = 0
+    for f in os.listdir(VOICE_DIR) if os.path.isdir(VOICE_DIR) else []:
+        path = os.path.join(VOICE_DIR, f)
+        if f not in used and os.path.getmtime(path) < now - 3600:  # an hour: never race a message being saved
+            os.remove(path)
+            gone += 1
+    return gone
+
+
+def set_away(tenant_id: str, on: bool, note: str = "") -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tenants SET away = ?, away_note = ? WHERE tenant_id = ?", (int(on), note if on else "", tenant_id))
+
+
+# ---------- Family profiles ----------
+PROFILE_MAX = 10
+
+
+def profiles(tenant_id: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT id, name, role, can_message, quiet_start, quiet_end FROM profiles WHERE tenant_id = ? ORDER BY id", (tenant_id,))]
+
+
+def add_profile(tenant_id: str, name: str, role: str, pin: str) -> tuple[int, str]:
+    """(id, "") or (0, reason)."""
+    with get_conn() as conn:
+        have = conn.execute("SELECT name, role FROM profiles WHERE tenant_id = ?", (tenant_id,)).fetchall()
+        if len(have) >= PROFILE_MAX:
+            return 0, f"Up to {PROFILE_MAX} family members"
+        if any(h["name"].lower() == name.lower() for h in have):
+            return 0, "That name is already used"
+        if role == "owner" and any(h["role"] == "owner" for h in have):
+            return 0, "The owner profile already exists"
+        return conn.execute("INSERT INTO profiles (tenant_id, name, role, pin_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                            (tenant_id, name, role, _hash_password(pin), int(time.time()))).lastrowid, ""
+
+
+def check_pin(tenant_id: str, profile_id: int, pin: str) -> bool:
+    with get_conn() as conn:
+        r = conn.execute("SELECT pin_hash FROM profiles WHERE id = ? AND tenant_id = ?", (profile_id, tenant_id)).fetchone()
+    return bool(r) and verify_password(pin, r["pin_hash"])
+
+
+def update_profile(tenant_id: str, profile_id: int, **fields) -> None:
+    if "pin" in fields:
+        fields["pin_hash"] = _hash_password(fields.pop("pin"))
+    allowed = {k: v for k, v in fields.items() if k in ("pin_hash", "can_message", "quiet_start", "quiet_end")}
+    if allowed:
+        with get_conn() as conn:
+            conn.execute(f"UPDATE profiles SET {', '.join(f'{k} = ?' for k in allowed)} WHERE id = ? AND tenant_id = ?",
+                         (*allowed.values(), profile_id, tenant_id))
+
+
+def delete_profile(tenant_id: str, profile_id: int) -> bool:
+    """Their private memories and conversations go with them."""
+    with get_conn() as conn:
+        if not conn.execute("DELETE FROM profiles WHERE id = ? AND tenant_id = ?", (profile_id, tenant_id)).rowcount:
+            return False
+        conn.execute("DELETE FROM memories WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
+        conn.execute("DELETE FROM conversations WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
+        return True
