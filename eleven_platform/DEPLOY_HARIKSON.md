@@ -66,11 +66,28 @@ the owner marks it found. Owner and data are kept.
 
 Rollout is to every robot at once. Test on one robot first (release to a local server).
 
+## AI provider (super admin)
+Robots' replies come from one AI provider for all robots, chosen in the portal's
+**AI Provider** page (shown only to super admins): Google Gemini, Anthropic Claude,
+OpenAI, or a custom OpenAI-compatible server (Ollama, vLLM: give its base URL, e.g.
+`http://127.0.0.1:11434/v1`). **Check All Providers** sends one short real question
+to each provider that has a key and shows time to first word and total time.
+
+Keys and admins live only in `/etc/harikson.env`, never in the database or portal:
+```bash
+HARIKSON_ADMIN_EMAILS=you@example.com      # comma-separated portal accounts
+GEMINI_API_KEY=...       ANTHROPIC_API_KEY=...
+OPENAI_API_KEY=...       CUSTOM_LLM_API_KEY=...   # custom: only if it needs one
+```
+Then `pm2 restart harikson --update-env`. Default provider is Gemini. Claude
+defaults to `claude-opus-5-5` at low effort with refusal fallbacks on; set
+`claude-haiku-5-5` in the Model box for the fastest and cheapest replies.
+
 ## Live server (harikson.neuravolt.in)
 | What | Where |
 |---|---|
 | Code (git checkout) | `/var/www/fastuser/data/www/neuravolt.in/harikson` |
-| Settings and secrets | `/etc/harikson.env` (root only): JWT secret, DB path, `GEMINI_API_KEY` |
+| Settings and secrets | `/etc/harikson.env` (root only): JWT secret, DB path, AI keys, `HARIKSON_ADMIN_EMAILS` |
 | Database | `/var/lib/harikson/eleven.db`, daily backup to `/var/backups/harikson` (`/etc/cron.d/harikson-backup`) |
 | Python | `/var/lib/harikson/venv` |
 | Process | PM2 `harikson` -> `deploy/start.sh` -> uvicorn on 127.0.0.1:8765 |

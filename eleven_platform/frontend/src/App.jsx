@@ -7,6 +7,7 @@ const Icon = ({ name }) => {
     devices: 'M4 6h16v10H4zM8 20h8M12 16v4',
     automation: 'M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
     lists: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
+    admin: 'M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z',
     mesh: 'M12 3v6M5.6 18l4.2-4.2M18.4 18l-4.2-4.2M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
     settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
   }
@@ -21,6 +22,11 @@ export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('eleven_jwt') || '')
   const [tenant, setTenant] = useState(null)
   const [tab, setTab] = useState('devices')
+  const [isAdmin, setIsAdmin] = useState(false)
+  const [llmStatus, setLlmStatus] = useState(null)
+  const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
+  const [llmChecks, setLlmChecks] = useState(null)
+  const [checking, setChecking] = useState(false)
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ email: '', password: '', owner_name: 'Ajay', home_city: 'Delhi' })
   const [err, setErr] = useState('')
@@ -79,6 +85,8 @@ export default function App() {
         req('/api/mesh'),
       ])
       setTenant(me.tenant)
+      setIsAdmin(!!me.is_admin)
+      if (me.is_admin) showLlm(await req('/api/admin/llm'))
       setSettings({
         owner_name: me.tenant.owner_name,
         home_city: me.tenant.home_city,
@@ -98,6 +106,12 @@ export default function App() {
   }
 
   useEffect(() => { loadAll() }, [token])
+
+  function showLlm(st) {
+    setLlmStatus(st)
+    const cur = st.providers.find(p => p.name === st.active)
+    setLlmForm({ provider: st.active, model: cur?.model || '', base_url: st.base_url || '' })
+  }
 
   async function handleAuth(e) {
     e.preventDefault()
@@ -124,6 +138,7 @@ export default function App() {
     ['lists', 'Lists & Chat'],
     ['mesh', 'Smart Mesh'],
     ['settings', 'Personalize'],
+    ...(isAdmin ? [['admin', 'AI Provider']] : []),
   ]
 
   const primaryDev = devices[0]
@@ -477,6 +492,63 @@ export default function App() {
               notify('Personalization saved!')
               loadAll()
             }}>Save Personalization</button>
+          </div>
+        )}
+        {tab === 'admin' && isAdmin && llmStatus && (
+          <div className="grid-2">
+            <div className="card">
+              <div className="card-title"><h3>AI Provider</h3><span className="badge accent">Super Admin · all robots</span></div>
+              <label>Provider</label>
+              <select value={llmForm.provider} onChange={e => {
+                const p = llmStatus.providers.find(x => x.name === e.target.value)
+                setLlmForm({ ...llmForm, provider: e.target.value, model: p?.model || '' })
+              }}>
+                {llmStatus.providers.map(p => (
+                  <option key={p.name} value={p.name}>
+                    {{ gemini: 'Google Gemini', claude: 'Anthropic Claude', openai: 'OpenAI', custom: 'Custom LLM (OpenAI-compatible)' }[p.name]}
+                    {p.name !== 'custom' && !p.key_set ? ' (no key on server)' : ''}
+                  </option>
+                ))}
+              </select>
+              <label>Model</label>
+              <input value={llmForm.model} onChange={e => setLlmForm({ ...llmForm, model: e.target.value })} />
+              {llmForm.provider === 'custom' && (<>
+                <label>Base URL (e.g. http://127.0.0.1:11434/v1 for Ollama)</label>
+                <input value={llmForm.base_url} onChange={e => setLlmForm({ ...llmForm, base_url: e.target.value })} />
+              </>)}
+              <p style={{ fontSize: 13, opacity: 0.7 }}>API keys stay in the server's /etc/harikson.env, never here. Active now: <b>{llmStatus.active}</b></p>
+              <button className="btn" style={{ marginTop: 8, width: '100%' }} onClick={async () => {
+                try { showLlm(await req('/api/admin/llm', { method: 'PUT', body: JSON.stringify(llmForm) })) }
+                catch (e) { notify(e.message); return }
+                notify(`Robots now use ${llmForm.provider}`)
+              }}>Use This Provider</button>
+            </div>
+            <div className="card">
+              <div className="card-title"><h3>Latency Check</h3><span className="badge accent">real request</span></div>
+              <p style={{ fontSize: 13, opacity: 0.7 }}>Sends one short question to every provider with a key. "First word" is what the robot's user waits for.</p>
+              <button className="btn" disabled={checking} style={{ width: '100%' }} onClick={async () => {
+                setChecking(true)
+                try { setLlmChecks((await req('/api/admin/llm/check', { method: 'POST', body: '{}' })).results) }
+                catch (e) { notify(e.message) }
+                setChecking(false)
+              }}>{checking ? 'Checking…' : 'Check All Providers'}</button>
+              {llmChecks && (
+                <table style={{ width: '100%', marginTop: 14, fontSize: 14, borderCollapse: 'collapse' }}>
+                  <thead><tr><th align="left">Provider</th><th align="right">First word</th><th align="right">Total</th></tr></thead>
+                  <tbody>
+                    {llmChecks.length === 0 && <tr><td colSpan={3}>No provider has a key yet.</td></tr>}
+                    {[...llmChecks].sort((a, b) => (b.ok - a.ok) || ((a.first_ms ?? 1e9) - (b.first_ms ?? 1e9))).map(r => (
+                      <tr key={r.provider}>
+                        <td>{r.provider}<div style={{ fontSize: 12, opacity: 0.6 }}>{r.model}</div></td>
+                        {r.ok
+                          ? (<><td align="right">{r.first_ms} ms</td><td align="right">{r.total_ms} ms</td></>)
+                          : (<td colSpan={2} align="right" style={{ color: '#d33' }}>{r.error}</td>)}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         )}
       </main>

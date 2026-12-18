@@ -8,6 +8,7 @@ import tempfile
 
 os.environ["ELEVEN_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
 os.environ.pop("ELEVEN_ALLOW_TEST_TOKEN", None)
+os.environ["HARIKSON_ADMIN_EMAILS"] = "boss@x.in"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
@@ -189,5 +190,45 @@ with db.get_conn() as conn:
 
 with db.get_conn() as conn:
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+# AI provider switch: super admin only, validated, used by robot replies
+import llm  # noqa: E402
+assert c.get("/api/admin/llm", headers=A).status_code == 403
+assert c.put("/api/admin/llm", json={"provider": "claude"}, headers=A).status_code == 403
+assert c.get("/api/tenant/me", headers=A).json()["is_admin"] is False
+BOSS = auth("boss@x.in")
+assert c.get("/api/tenant/me", headers=BOSS).json()["is_admin"] is True
+assert server.llm_config()["provider"] == "gemini"  # default
+assert c.put("/api/admin/llm", json={"provider": "nope"}, headers=BOSS).status_code == 400
+assert c.put("/api/admin/llm", json={"provider": "custom"}, headers=BOSS).status_code == 400  # needs URL
+assert c.put("/api/admin/llm", json={"provider": "custom", "base_url": "file:///etc/passwd"}, headers=BOSS).status_code == 400
+assert c.put("/api/admin/llm", json={"provider": "claude", "model": "x; rm -rf"}, headers=BOSS).status_code == 400
+r = c.put("/api/admin/llm", json={"provider": "claude", "model": "claude-haiku-5-5"}, headers=BOSS)
+assert r.status_code == 200 and r.json()["active"] == "claude"
+assert server.llm_config() == {"provider": "claude", "model": "claude-haiku-5-5", "base_url": ""}
+assert "key" not in json.dumps(r.json()).replace("key_set", "")  # keys never sent to the portal
+seen = {}
+def fake_stream(cfg, system, turns):
+    seen.update(cfg=cfg, turns=turns)
+    yield "Hello there. "
+    yield "How can I help?"
+llm.stream_reply = fake_stream
+import asyncio  # noqa: E402
+async def run_turn():
+    q = asyncio.Queue()
+    await asyncio.to_thread(server.stream_llm_sentences_sync, "hi", [], db.get_tenant_by_id(
+        server.jwt.decode(BOSS["Authorization"][7:], server.JWT_SECRET, algorithms=["HS256"])["sub"]), q, asyncio.get_running_loop())
+    out = []
+    while (s := await q.get()) is not None:
+        out.append(s)
+    return out
+assert asyncio.run(run_turn()) == ["Hello there.", "How can I help?"]
+assert seen["cfg"]["provider"] == "claude" and seen["turns"][-1] == {"role": "user", "content": "hi"}
+for k in ("GEMINI_API_KEY", "OPENAI_API_KEY"):
+    os.environ.pop(k, None)
+os.environ["ANTHROPIC_API_KEY"] = "x"
+llm.check_latency = lambda cfg: {"ok": True, "first_ms": 5, "total_ms": 9, "reply": "hi"}
+res = c.post("/api/admin/llm/check", json={}, headers=BOSS).json()["results"]
+assert [x["provider"] for x in res] == ["claude"], res  # only providers with a key
 
 print("all security checks passed")

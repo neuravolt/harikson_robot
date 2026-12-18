@@ -31,6 +31,8 @@ import jwt
 import numpy as np
 from pydantic import BaseModel
 import requests
+
+import llm
 import speech_recognition as sr
 
 import db
@@ -55,18 +57,11 @@ if "ELEVEN_JWT_SECRET" not in os.environ:
     log.warning("ELEVEN_JWT_SECRET not set - using a random secret; logins reset on restart")
 JWT_ALG = "HS256"
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-if not GEMINI_API_KEY:
-    log.warning("GEMINI_API_KEY not set - AI answers will fail")
+# Super admins (comma-separated emails) can switch the AI provider in the portal
+ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("HARIKSON_ADMIN_EMAILS", "").split(",") if e.strip()}
 
 MAX_TEXT_BYTES = 8 * 1024           # one JSON control message
 MAX_TURN_AUDIO_BYTES = 30 * RATE * 2  # 30 s of PCM16 per turn (robot max is 25 s)
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_ENDPOINT = os.environ.get(
-    "GEMINI_ENDPOINT",
-    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-)
-GEMINI_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "12"))
 
 STT_LANG = os.environ.get("STT_LANG", "en-IN")
 EDGE_RATE = os.environ.get("EDGE_RATE", "+10%")
@@ -74,8 +69,6 @@ FALLBACK_SAY_VOICE = os.environ.get("TTS_VOICE", "Tara")
 GREETING_TEXT = "Hello, I am Harikson, how may I help you?"
 ASK_SONG_TEXT = "Which song would you like me to play?"
 
-HTTP = requests.Session()
-HTTP.headers.update({"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY})
 
 GREETING_WORDS = {
     "harikson", "hariksan", "harrison", "eleven", "11", "hello", "hi", "hey", "hlo", "halo", "helo",
@@ -329,72 +322,50 @@ def resolve_youtube_audio_url_sync(song_query: str) -> str | None:
     return None
 
 
-def _build_gemini_payload(user_text: str, history: list[dict], tenant: dict) -> dict:
+def llm_config() -> dict:
+    """Active AI provider, as the super admin set it (default: Gemini)."""
+    cfg = db.get_setting("llm", {}) or {}
+    p = cfg.get("provider") if cfg.get("provider") in llm.PROVIDERS else "gemini"
+    return {"provider": p, "model": (cfg.get("models") or {}).get(p) or llm.DEFAULT_MODELS[p],
+            "base_url": cfg.get("base_url", "")}
+
+
+def _system_prompt(tenant: dict) -> str:
     now_str = datetime.now(IST).strftime("%A, %B %d, %Y %I:%M %p")
     extra = f" Owner: {tenant['owner_name']}. Home city: {tenant['home_city']}."
     if tenant.get("persona_prompt"):
         extra += f" Persona: {tenant['persona_prompt']}."
-    sys_text = (
+    return (
         f"You are Harikson, a warm natural voice assistant like Alexa. Current local time: {now_str}.{extra} "
         "Always reply in simple, natural English in 1 to 2 short spoken sentences with no markdown or symbols. "
         "Use conversation history to understand follow-up questions and pronouns."
     )
-    contents = []
+
+
+def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict, sent_q: asyncio.Queue, loop: asyncio.AbstractEventLoop) -> None:
+    turns = []
     for row in history[-10:]:
-        contents.append({"role": "user", "parts": [{"text": row["user_text"]}]})
-        contents.append({"role": "model", "parts": [{"text": row["reply_text"]}]})
-    contents.append({"role": "user", "parts": [{"text": user_text}]})
-    return {
-        "systemInstruction": {"parts": [{"text": sys_text}]},
-        "contents": contents,
-        "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "maxOutputTokens": 90},
-    }
-
-
-def _extract_sse_delta(chunk: dict) -> str:
-    parts = []
-    for cand in chunk.get("candidates") or []:
-        for part in (cand.get("content") or {}).get("parts") or []:
-            txt = part.get("text")
-            if isinstance(txt, str):
-                parts.append(txt)
-    return "".join(parts)
-
-
-def stream_gemini_sentences_sync(user_text: str, history: list[dict], tenant: dict, sent_q: asyncio.Queue, loop: asyncio.AbstractEventLoop) -> None:
-    stream_url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse"
-    payload = _build_gemini_payload(user_text, history, tenant)
+        turns.append({"role": "user", "content": row["user_text"]})
+        turns.append({"role": "assistant", "content": row["reply_text"]})
+    turns.append({"role": "user", "content": user_text})
+    cfg = llm_config()
     buf = ""
     try:
-        with HTTP.post(stream_url, json=payload, stream=True, timeout=(4, GEMINI_TIMEOUT)) as r:
-            r.raise_for_status()
-            for raw_line in r.iter_lines(decode_unicode=True):
-                if not raw_line or not raw_line.startswith("data:"):
-                    continue
-                body = raw_line[5:].strip()
-                if not body or body == "[DONE]":
-                    continue
-                try:
-                    chunk = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                delta = _extract_sse_delta(chunk)
-                if not delta:
-                    continue
-                buf += delta
-                while True:
-                    m = re.match(r"^(.*?[.!?](?:\s+|$))(.*)$", buf, flags=re.S)
-                    if not m:
-                        break
-                    s = m.group(1).strip()
-                    buf = m.group(2)
-                    if s:
-                        loop.call_soon_threadsafe(sent_q.put_nowait, s)
+        for delta in llm.stream_reply(cfg, _system_prompt(tenant), turns):
+            buf += delta
+            while True:
+                m = re.match(r"^(.*?[.!?](?:\s+|$))(.*)$", buf, flags=re.S)
+                if not m:
+                    break
+                s = m.group(1).strip()
+                buf = m.group(2)
+                if s:
+                    loop.call_soon_threadsafe(sent_q.put_nowait, s)
         if buf.strip():
             loop.call_soon_threadsafe(sent_q.put_nowait, buf.strip())
     except Exception as exc:
-        log.error("Gemini stream failed: %s", exc)
-        loop.call_soon_threadsafe(sent_q.put_nowait, "Sorry, I could not reach Gemini right now.")
+        log.error("%s stream failed: %s", cfg["provider"], exc)
+        loop.call_soon_threadsafe(sent_q.put_nowait, "Sorry, I could not reach the AI right now.")
     finally:
         loop.call_soon_threadsafe(sent_q.put_nowait, None)
 
@@ -680,9 +651,82 @@ def api_login(body: AuthBody):
     return {"token": make_jwt(ten["tenant_id"], ten["email"]), "tenant": ten}
 
 
+def is_admin(ten: dict) -> bool:
+    return ten["email"].lower() in ADMIN_EMAILS
+
+
+def require_admin(ten: dict = Depends(get_current_tenant)) -> dict:
+    if not is_admin(ten):
+        raise HTTPException(status_code=403, detail="Super admin only")
+    return ten
+
+
 @app.get("/api/tenant/me")
 def api_me(ten: dict = Depends(get_current_tenant)):
-    return {"tenant": ten}
+    return {"tenant": ten, "is_admin": is_admin(ten)}
+
+
+class LlmBody(BaseModel):
+    provider: str
+    model: str = ""
+    base_url: str = ""
+
+
+def llm_status() -> dict:
+    cfg = db.get_setting("llm", {}) or {}
+    models = cfg.get("models") or {}
+    return {
+        "active": llm_config()["provider"],
+        "base_url": cfg.get("base_url", ""),
+        "providers": [{"name": p, "model": models.get(p) or llm.DEFAULT_MODELS[p], "key_set": llm.key_set(p)}
+                      for p in llm.PROVIDERS],
+    }
+
+
+@app.get("/api/admin/llm")
+def api_admin_llm(_: dict = Depends(require_admin)):
+    return llm_status()
+
+
+@app.put("/api/admin/llm")
+def api_admin_llm_set(body: LlmBody, ten: dict = Depends(require_admin)):
+    if body.provider not in llm.PROVIDERS:
+        raise HTTPException(status_code=400, detail="Unknown provider")
+    if body.model and not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,80}", body.model):
+        raise HTTPException(status_code=400, detail="Bad model name")
+    if body.base_url and not re.fullmatch(r"https?://[^\s]{1,200}", body.base_url):
+        raise HTTPException(status_code=400, detail="Base URL must start with http:// or https://")
+    if body.provider == "custom" and not body.base_url:
+        raise HTTPException(status_code=400, detail="Custom LLM needs a base URL")
+    cfg = db.get_setting("llm", {}) or {}
+    cfg["provider"] = body.provider
+    cfg.setdefault("models", {})
+    if body.model:
+        cfg["models"][body.provider] = body.model
+    if body.provider == "custom":
+        cfg["base_url"] = body.base_url
+    db.set_setting("llm", cfg)
+    log.info("AI provider set to %s (%s) by %s", body.provider, body.model or "default model", ten["email"])
+    return llm_status()
+
+
+class LlmCheckBody(BaseModel):
+    provider: str = ""
+
+
+@app.post("/api/admin/llm/check")
+async def api_admin_llm_check(body: LlmCheckBody, _: dict = Depends(require_admin)):
+    """Real short request to each provider that has a key: time to first word and total."""
+    st = llm_status()
+    cfgs = []
+    for p in st["providers"]:
+        if body.provider and p["name"] != body.provider:
+            continue
+        ready = p["key_set"] if p["name"] != "custom" else bool(st["base_url"])
+        if ready:
+            cfgs.append({"provider": p["name"], "model": p["model"], "base_url": st["base_url"]})
+    results = await asyncio.gather(*(asyncio.to_thread(llm.check_latency, c) for c in cfgs))
+    return {"results": [{"provider": c["provider"], "model": c["model"], **r} for c, r in zip(cfgs, results)]}
 
 
 @app.put("/api/tenant/settings")
@@ -1069,11 +1113,11 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
                 await proc.wait()
         return
 
-    # 5) Streaming Gemini AI with persistent per-tenant context
+    # 5) Streaming AI reply (provider chosen by the super admin)
     history = db.get_recent_conversations(tid, limit=10)
     sent_q: asyncio.Queue[str | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()
-    gem_task = asyncio.create_task(asyncio.to_thread(stream_gemini_sentences_sync, question, history, ten, sent_q, loop))
+    gem_task = asyncio.create_task(asyncio.to_thread(stream_llm_sentences_sync, question, history, ten, sent_q, loop))
     pace = {"started": False, "t_next": time.monotonic(), "chunk_idx": 0}
     parts = []
     while True:

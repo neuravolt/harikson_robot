@@ -53,6 +53,11 @@ def init_db() -> None:
         conn.execute("PRAGMA journal_mode = WAL;")  # stored in the file, stays on
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS tenants (
                 tenant_id TEXT PRIMARY KEY,
                 email TEXT UNIQUE NOT NULL,
@@ -591,3 +596,15 @@ def toggle_smart_device(tenant_id: str, smart_id: str, state_on: bool) -> dict |
         conn.execute("UPDATE smart_devices SET state_on = ? WHERE id = ? AND tenant_id = ?", (1 if state_on else 0, smart_id, tenant_id))
         row = conn.execute("SELECT * FROM smart_devices WHERE id = ? AND tenant_id = ?", (smart_id, tenant_id)).fetchone()
         return dict(row) if row else None
+
+
+def get_setting(key: str, default=None):
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return json.loads(row["value"]) if row else default
+
+
+def set_setting(key: str, value) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO app_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     (key, json.dumps(value)))

@@ -7,3 +7,4 @@ requests>=2.32.0
 SpeechRecognition>=3.10.0
 yt-dlp>=2026.0.0
 qrcode>=7.4
+anthropic>=2.0
