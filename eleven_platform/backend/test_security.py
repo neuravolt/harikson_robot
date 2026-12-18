@@ -546,4 +546,83 @@ assert c.post("/api/admin/billing/refund", json={"order_id": oid}, headers=BOSS)
 assert refunds == [(oid, 199)] and db.get_payment(oid)["status"] == "refunded" and not db.subscription(tA)["active"]
 assert c.post("/api/admin/billing/refund", json={"order_id": oid}, headers=BOSS).status_code == 400  # once
 
+# Shared Memory Vault: members only, file types and size, capsules hidden until open,
+# comments/reactions, soft delete + restore + purge, export zip, play needs an online robot
+import zipfile as _zf, io as _io, time  # noqa: E401,E402
+from datetime import datetime  # noqa: E402
+db.VAULT_DIR = tempfile.mkdtemp()
+V = auth("v1@x.in"); W = auth("v2@x.in"); X = auth("v3@x.in")
+vc = c.post("/api/circles", json={"name": "Batch 26", "kind": "graduation", "college": "IIT", "batch": "CSE", "grad_year": 2026}, headers=V).json()
+cid = vc["id"]
+c.post("/api/circles/join", json={"code": vc["invite_code"]}, headers=W)
+JPG = b"\xff\xd8\xff" + b"x" * 1000
+up = lambda h, kind="photo", mime="image/jpeg", data=JPG, **q: c.post(f"/api/vault/upload/{cid}", params={"kind": kind, **q}, content=data, headers={**h, "content-type": mime})
+assert up(X).status_code == 404                                            # not a member
+assert up(V, mime="application/x-msdownload").status_code == 400           # wrong type
+assert up(V, kind="voice", mime="image/jpeg").status_code == 400           # type must match kind
+assert up(V, kind="note", mime="text/plain", data=b"", caption="").status_code == 400
+assert up(V, data=b"").status_code == 413
+pid = up(V, caption="Farewell night", taken_at=1767225600).json()["id"]
+nid = up(W, kind="note", mime="text/plain", data=b"", caption="Canteen samosas forever").json()["id"]
+cap = up(V, caption="Open in 2031", unlock_at=int(time.time()) + 86400 * 365 * 5).json()["id"]
+assert up(V, unlock_at=1000).status_code == 400                            # capsule must open in the future
+r = c.get(f"/api/vault/{pid}/file", headers=W)
+assert r.status_code == 200 and r.content == JPG and r.headers["content-type"] == "image/jpeg"
+assert c.get(f"/api/vault/{pid}/file", headers=X).status_code == 404
+items = {i["id"]: i for i in c.get(f"/api/circles/{cid}/vault", headers=W).json()["items"]}
+assert items[cap]["locked"] and items[cap]["caption"] == "" and c.get(f"/api/vault/{cap}/file", headers=W).status_code == 403
+assert c.get(f"/api/vault/{cap}/file", headers=V).status_code == 200    # the uploader still sees it
+assert c.get(f"/api/circles/{cid}/vault", headers=V).json()["used"] == 2 * len(JPG)
+assert c.post(f"/api/vault/{pid}/comments", json={"text": "Best night!"}, headers=W).status_code == 200
+assert c.post(f"/api/vault/{cap}/comments", json={"text": "peek"}, headers=W).status_code == 400
+assert c.put(f"/api/vault/{pid}/reaction", json={"emoji": "❤️"}, headers=W).status_code == 200
+assert c.put(f"/api/vault/{pid}/reaction", json={"emoji": "💩"}, headers=W).status_code == 400
+it = next(i for i in c.get(f"/api/circles/{cid}/vault", headers=V).json()["items"] if i["id"] == pid)
+assert it["reactions"] == {"❤️": 1} and it["comments"][0]["text"] == "Best night!"
+assert c.put(f"/api/vault/{pid}", json={"caption": "hacked"}, headers=W).status_code == 403   # not uploader, not admin
+assert c.delete(f"/api/vault/{pid}", headers=W).status_code == 403
+assert c.put(f"/api/vault/{nid}", json={"archived": True}, headers=V).status_code == 200      # owner may
+assert c.delete(f"/api/vault/{pid}", headers=V).status_code == 200
+assert pid not in [i["id"] for i in c.get(f"/api/circles/{cid}/vault", headers=V).json()["items"]]
+assert pid in [i["id"] for i in c.get(f"/api/circles/{cid}/vault?deleted=true", headers=V).json()["items"]]
+assert c.post(f"/api/vault/{pid}/restore", headers=V).status_code == 200
+assert c.post(f"/api/vault/{pid}/play", json={}, headers=V).status_code == 409   # no robot online
+z = c.get(f"/api/circles/{cid}/vault/export", headers=W)
+names = _zf.ZipFile(_io.BytesIO(z.content)).namelist()
+assert z.status_code == 200 and "memories.csv" in names and len(names) == 2, names   # photo + csv; capsule and note excluded as files
+assert "Canteen samosas" in _zf.ZipFile(_io.BytesIO(z.content)).read("memories.csv").decode()
+c.delete(f"/api/circles/{cid}/me", headers=W)                       # leaving keeps what W shared
+assert nid in [i["id"] for i in c.get(f"/api/circles/{cid}/vault", headers=V).json()["items"]]
+db.update_vault_item(pid, deleted_at=int(time.time()) - 31 * 86400)
+assert db.purge_vault() == 1 and not os.path.exists(db.vault_path(cid, pid))
+c.post("/api/circles/join", json={"code": vc["invite_code"]}, headers=W)
+
+# Time-capsule messages: hidden from the inbox until due; sender can list and cancel
+assert c.post("/api/messages", json={"to": "Batch 26", "text": "Open me", "deliver_at": 5}, headers=V).status_code == 400
+r = c.post("/api/messages", json={"to": "Batch 26", "text": "Hello future us", "deliver_at": int(time.time()) + 3600}, headers=V)
+assert r.status_code == 200 and "delivered on" in r.json()["detail"]
+assert not [m for m in c.get("/api/messages", headers=W).json()["messages"] if m["text"] == "Hello future us"]
+sch = c.get("/api/messages/scheduled", headers=V).json()["scheduled"]
+assert len(sch) == 1 and sch[0]["recipients"] == 1
+assert c.delete(f"/api/messages/scheduled/{sch[0]['id']}", headers=W).status_code == 404
+assert c.delete(f"/api/messages/scheduled/{sch[0]['id']}", headers=V).status_code == 200 and not c.get("/api/messages/scheduled", headers=V).json()["scheduled"]
+
+# Dates and polls
+assert c.post(f"/api/circles/{cid}/dates", json={"label": "Riya's birthday", "month": 2, "day": 30}, headers=W).status_code == 400
+assert c.post(f"/api/circles/{cid}/dates", json={"label": "Riya's birthday", "month": 2, "day": 29}, headers=W).status_code == 200
+assert c.post(f"/api/circles/{cid}/dates", json={"label": "x", "month": 1, "day": 1}, headers=X).status_code in (404, 422)
+nw = datetime(2027, 2, 28, 9, 0)
+before = len(db.unheard_messages(tid_of(V)))
+db.add_circle_date(cid, tid_of(V), "Graduation day", 2, 28)
+db.set_setting("capsules_checked_at", 0)
+assert server.daily_circle_jobs(nw) >= 2
+assert any("Graduation day" in m["text"] for m in db.unheard_messages(tid_of(V)))
+assert c.post(f"/api/circles/{cid}/polls", json={"question": "Reunion where?", "options": ["Goa", "goa"]}, headers=V).status_code == 400
+pl = c.post(f"/api/circles/{cid}/polls", json={"question": "Reunion where?", "options": ["Goa", "Manali"], "days": 3}, headers=V).json()["polls"][0]
+assert any("Reunion where?" in m["text"] for m in db.unheard_messages(tid_of(W)))
+assert c.post(f"/api/polls/{pl['id']}/vote", json={"choice": 1}, headers=W).json()["polls"][0]["votes"] == [0, 1]
+assert c.post(f"/api/polls/{pl['id']}/vote", json={"choice": 0}, headers=W).json()["polls"][0]["votes"] == [1, 0]   # change vote
+assert c.post(f"/api/polls/{pl['id']}/vote", json={"choice": 0}, headers=X).status_code == 404
+assert c.delete(f"/api/polls/{pl['id']}", headers=W).status_code == 404 and c.delete(f"/api/polls/{pl['id']}", headers=V).status_code == 200
+
 print("all security checks passed")

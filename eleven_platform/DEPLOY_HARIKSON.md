@@ -149,3 +149,11 @@ Each order sends Cashfree `notify_url = https://harikson.neuravolt.in/v1/cashfre
 A payment counts only when the server confirms it (signed webhook or Cashfree says PAID, and the
 amount matches). Admin → Billing: edit plans and prices, give free days, refund (through Cashfree).
 Plans do not auto-renew (Cashfree Subscriptions/autopay can come later).
+
+## Shared Memory Vault
+
+Files are stored in `/var/lib/harikson/vault/<circle>/` (next to the database; include it in
+backups). Up to 50 MB a file (nginx: `/api/vault/upload/` allows 55m), 1 GB per circle by
+default: set `HARIKSON_VAULT_MB` in `/etc/harikson.env` to change it. Deleted items can be
+restored for 30 days, then the 9 am daily job removes them. That job also announces circle
+birthdays and anniversaries, and time capsules that opened.

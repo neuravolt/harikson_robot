@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
+import Vault from './Vault.jsx'
 
 // Circle tab: circles (friends / graduation), invites, roles, and the message inbox.
-export default function Circles({ req, notify, devices, me }) {
+export default function Circles({ req, notify, devices, me, token }) {
+  const [open, setOpen] = useState('')
   const [circles, setCircles] = useState([])
   const [blocked, setBlocked] = useState([])
   const [inbox, setInbox] = useState([])
@@ -66,7 +68,10 @@ export default function Circles({ req, notify, devices, me }) {
         <div className="card" key={c.id} style={{ marginTop: 18 }}>
           <div className="card-title">
             <h3>{c.name}</h3>
-            <span className="badge accent">{c.kind === 'graduation' ? `🎓 ${[c.college, c.batch, c.grad_year || ''].filter(Boolean).join(' · ')}` : `${c.members.length} members`}</span>
+            <div className="row">
+              <span className="badge accent">{c.kind === 'graduation' ? `🎓 ${[c.college, c.batch, c.grad_year || ''].filter(Boolean).join(' · ')}` : `${c.members.length} members`}</span>
+              <button className="btn" onClick={() => setOpen(open === c.id ? '' : c.id)}>{open === c.id ? 'Hide vault' : '📸 Memory Vault'}</button>
+            </div>
           </div>
           {c.invite_code && (
             <div className="list-row between">
@@ -117,6 +122,7 @@ export default function Circles({ req, notify, devices, me }) {
               <button className="btn ghost" onClick={() => confirm('Leave? The longest-standing admin (or member) becomes owner.') && act(`/api/circles/${c.id}/me`, 'DELETE')}>Leave</button>
             )}
           </div>
+          {open === c.id && <Vault circle={c} req={req} notify={notify} token={token} devices={devices} me={me} onClose={() => setOpen('')} />}
         </div>
       ))}
 

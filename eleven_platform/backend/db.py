@@ -145,6 +145,68 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_payments_tenant ON payments(tenant_id);
 
+            -- Shared Memory Vault: files on disk under VAULT_DIR/<circle>/<id>; rows stay when the uploader leaves
+            CREATE TABLE IF NOT EXISTS vault_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                circle_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,          -- uploader (no FK: kept after they leave or delete the account)
+                by_name TEXT NOT NULL,
+                kind TEXT NOT NULL,               -- photo | video | voice | note
+                mime TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                caption TEXT NOT NULL DEFAULT '',
+                taken_at INTEGER NOT NULL,        -- timeline date
+                unlock_at INTEGER NOT NULL DEFAULT 0,  -- time capsule
+                archived INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER NOT NULL DEFAULT 0, -- recoverable for 30 days
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_vault_circle ON vault_items(circle_id, taken_at);
+            CREATE TABLE IF NOT EXISTS vault_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                tenant_id TEXT NOT NULL,
+                by_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (item_id) REFERENCES vault_items(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS vault_reactions (
+                item_id INTEGER NOT NULL,
+                tenant_id TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                PRIMARY KEY (item_id, tenant_id),
+                FOREIGN KEY (item_id) REFERENCES vault_items(id) ON DELETE CASCADE
+            );
+            -- Birthdays and anniversaries announced to the whole circle
+            CREATE TABLE IF NOT EXISTS circle_dates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                circle_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                month INTEGER NOT NULL,
+                day INTEGER NOT NULL,
+                FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS polls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                circle_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                question TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                closes_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS poll_votes (
+                poll_id INTEGER NOT NULL,
+                tenant_id TEXT NOT NULL,
+                choice INTEGER NOT NULL,
+                PRIMARY KEY (poll_id, tenant_id),
+                FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -285,6 +347,7 @@ def init_db() -> None:
         added = {
             "device_inventory": [("lost", "INTEGER NOT NULL DEFAULT 0")],
             "memories": [("approved", "INTEGER NOT NULL DEFAULT 1")],
+            "messages": [("deliver_at", "INTEGER NOT NULL DEFAULT 0")],
             "tenants": [("quiet_start", "TEXT NOT NULL DEFAULT ''"), ("quiet_end", "TEXT NOT NULL DEFAULT ''"),
                         ("facts_scanned_at", "INTEGER NOT NULL DEFAULT 0"),
                         ("plan", "TEXT NOT NULL DEFAULT 'free'"), ("plan_until", "INTEGER NOT NULL DEFAULT 0"),
@@ -1153,10 +1216,11 @@ MESSAGE_INBOX_MAX = 200
 
 
 def add_message(to_tenant: str, from_name: str, text: str, from_tenant: str | None = None,
-                circle_id: str | None = None, to_device: str | None = None) -> int:
+                circle_id: str | None = None, to_device: str | None = None, deliver_at: int = 0) -> int:
     with get_conn() as conn:
-        cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (to_tenant, to_device, from_tenant, from_name, circle_id, text, int(time.time())))
+        cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at, deliver_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (to_tenant, to_device, from_tenant, from_name, circle_id, text, int(time.time()), deliver_at))
         conn.execute("DELETE FROM messages WHERE to_tenant = ? AND id NOT IN "
                      "(SELECT id FROM messages WHERE to_tenant = ? ORDER BY id DESC LIMIT ?)", (to_tenant, to_tenant, MESSAGE_INBOX_MAX))
         return cur.lastrowid
@@ -1166,8 +1230,8 @@ def inbox(tenant_id: str, limit: int = 100) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT m.id, m.from_name, m.text, m.created_at, m.heard, m.circle_id, c.name AS circle_name, m.to_device "
-            "FROM messages m LEFT JOIN circles c ON c.id = m.circle_id WHERE m.to_tenant = ? ORDER BY m.id DESC LIMIT ?",
-            (tenant_id, limit))]
+            "FROM messages m LEFT JOIN circles c ON c.id = m.circle_id WHERE m.to_tenant = ? AND m.deliver_at <= ? "
+            "ORDER BY m.id DESC LIMIT ?", (tenant_id, int(time.time()), limit))]
 
 
 def messages_to_announce(device_id: str) -> list[dict]:
@@ -1179,15 +1243,16 @@ def messages_to_announce(device_id: str) -> list[dict]:
             return []
         return [dict(r) for r in conn.execute(
             "SELECT m.* FROM messages m LEFT JOIN circle_members cm ON cm.circle_id = m.circle_id AND cm.tenant_id = m.to_tenant "
-            "WHERE m.to_tenant = ? AND m.heard = 0 AND ("
+            "WHERE m.to_tenant = ? AND m.heard = 0 AND m.deliver_at <= ? AND ("
             "  m.to_device = ? OR (m.to_device IS NULL AND m.circle_id IS NULL) OR "
             "  (m.circle_id IS NOT NULL AND COALESCE(cm.muted, 0) = 0 AND (cm.device_id IS NULL OR cm.device_id = ?))"
-            ") ORDER BY m.id", (dev["tenant_id"], device_id, device_id))]
+            ") ORDER BY m.id", (dev["tenant_id"], int(time.time()), device_id, device_id))]
 
 
 def unheard_messages(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM messages WHERE to_tenant = ? AND heard = 0 ORDER BY id", (tenant_id,))]
+        return [dict(r) for r in conn.execute("SELECT * FROM messages WHERE to_tenant = ? AND heard = 0 AND deliver_at <= ? ORDER BY id",
+                                              (tenant_id, int(time.time())))]
 
 
 def mark_heard(tenant_id: str, ids: list[int] | None = None) -> None:
@@ -1318,3 +1383,191 @@ def revenue() -> dict:
                 "refunded_total": one("SELECT SUM(amount) FROM payments WHERE status = 'refunded'"),
                 "paid_30d": one("SELECT SUM(amount) FROM payments WHERE status = 'paid' AND paid_at > ?", int(time.time()) - 30 * 86400),
                 "active_subscribers": one("SELECT COUNT(*) FROM tenants WHERE plan_until > ?", int(time.time()))}
+
+
+# ---------- Shared Memory Vault ----------
+VAULT_DIR = os.environ.get("HARIKSON_VAULT_DIR") or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "vault")
+VAULT_MB = int(os.environ.get("HARIKSON_VAULT_MB", "1024"))  # storage per circle
+VAULT_RECOVER_DAYS = 30
+
+
+def vault_path(circle_id: str, item_id: int) -> str:
+    return os.path.join(VAULT_DIR, circle_id, str(item_id))
+
+
+def vault_used(circle_id: str) -> int:
+    with get_conn() as conn:
+        return conn.execute("SELECT COALESCE(SUM(size), 0) FROM vault_items WHERE circle_id = ?", (circle_id,)).fetchone()[0]
+
+
+def add_vault_item(circle_id: str, tenant_id: str, by_name: str, kind: str, mime: str, data: bytes,
+                   caption: str, taken_at: int, unlock_at: int) -> int:
+    now = int(time.time())
+    with get_conn() as conn:
+        cur = conn.execute("INSERT INTO vault_items (circle_id, tenant_id, by_name, kind, mime, size, caption, taken_at, unlock_at, created_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (circle_id, tenant_id, by_name, kind, mime, len(data), caption, taken_at or now, unlock_at, now))
+        item_id = cur.lastrowid
+        if data:
+            os.makedirs(os.path.join(VAULT_DIR, circle_id), exist_ok=True)
+            tmp = vault_path(circle_id, item_id) + ".part"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, vault_path(circle_id, item_id))
+        return item_id
+
+
+def vault_item(item_id: int) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM vault_items WHERE id = ?", (item_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def vault_list(circle_id: str, viewer: str, deleted: bool = False) -> list[dict]:
+    """Timeline, newest first. A locked capsule shows only who, when it opens, and no content (except to its uploader)."""
+    now = int(time.time())
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM vault_items WHERE circle_id = ? AND (deleted_at > 0) = ? ORDER BY taken_at DESC, id DESC",
+            (circle_id, 1 if deleted else 0))]
+        for r in rows:
+            r["locked"] = r["unlock_at"] > now
+            r["comments"] = [dict(c) for c in conn.execute(
+                "SELECT id, tenant_id, by_name, text, created_at FROM vault_comments WHERE item_id = ? ORDER BY id", (r["id"],))]
+            r["reactions"] = {e["emoji"]: e["n"] for e in conn.execute(
+                "SELECT emoji, COUNT(*) AS n FROM vault_reactions WHERE item_id = ? GROUP BY emoji", (r["id"],))}
+            mine = conn.execute("SELECT emoji FROM vault_reactions WHERE item_id = ? AND tenant_id = ?", (r["id"], viewer)).fetchone()
+            r["my_reaction"] = mine["emoji"] if mine else ""
+            if r["locked"] and r["tenant_id"] != viewer:
+                r.update(caption="", comments=[], reactions={}, mime="", size=0)
+    return rows
+
+
+def update_vault_item(item_id: int, **fields) -> None:
+    allowed = {k: v for k, v in fields.items() if k in ("caption", "archived", "deleted_at", "taken_at") and v is not None}
+    if allowed:
+        with get_conn() as conn:
+            conn.execute(f"UPDATE vault_items SET {', '.join(f'{k} = ?' for k in allowed)} WHERE id = ?", (*allowed.values(), item_id))
+
+
+def add_vault_comment(item_id: int, tenant_id: str, by_name: str, text: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO vault_comments (item_id, tenant_id, by_name, text, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (item_id, tenant_id, by_name, text, int(time.time())))
+
+
+def delete_vault_comment(comment_id: int, tenant_id: str, is_admin: bool) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM vault_comments WHERE id = ? AND (tenant_id = ? OR ?)",
+                            (comment_id, tenant_id, int(is_admin))).rowcount > 0
+
+
+def set_vault_reaction(item_id: int, tenant_id: str, emoji: str) -> None:
+    with get_conn() as conn:
+        if emoji:
+            conn.execute("INSERT OR REPLACE INTO vault_reactions (item_id, tenant_id, emoji) VALUES (?, ?, ?)", (item_id, tenant_id, emoji))
+        else:
+            conn.execute("DELETE FROM vault_reactions WHERE item_id = ? AND tenant_id = ?", (item_id, tenant_id))
+
+
+def purge_vault() -> int:
+    """Remove items deleted more than 30 days ago, and folders of circles that no longer exist."""
+    import shutil
+    cutoff = int(time.time()) - VAULT_RECOVER_DAYS * 86400
+    with get_conn() as conn:
+        old = [dict(r) for r in conn.execute("SELECT id, circle_id FROM vault_items WHERE deleted_at > 0 AND deleted_at < ?", (cutoff,))]
+        conn.execute("DELETE FROM vault_items WHERE deleted_at > 0 AND deleted_at < ?", (cutoff,))
+        circles = {r["id"] for r in conn.execute("SELECT id FROM circles")}
+    for r in old:
+        try:
+            os.remove(vault_path(r["circle_id"], r["id"]))
+        except FileNotFoundError:
+            pass
+    if os.path.isdir(VAULT_DIR):
+        for d in os.listdir(VAULT_DIR):
+            if d not in circles:
+                shutil.rmtree(os.path.join(VAULT_DIR, d), ignore_errors=True)
+    return len(old)
+
+
+# ---------- Convocation: dates and polls ----------
+def circle_dates(circle_id: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM circle_dates WHERE circle_id = ? ORDER BY month, day", (circle_id,))]
+
+
+def add_circle_date(circle_id: str, tenant_id: str, label: str, month: int, day: int) -> int:
+    with get_conn() as conn:
+        return conn.execute("INSERT INTO circle_dates (circle_id, tenant_id, label, month, day) VALUES (?, ?, ?, ?, ?)",
+                            (circle_id, tenant_id, label, month, day)).lastrowid
+
+
+def delete_circle_date(date_id: int, circle_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM circle_dates WHERE id = ? AND circle_id = ?", (date_id, circle_id))
+
+
+def dates_on(month: int, day: int) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM circle_dates WHERE month = ? AND day = ?", (month, day))]
+
+
+def circle_member_ids(circle_id: str) -> list[str]:
+    with get_conn() as conn:
+        return [r["tenant_id"] for r in conn.execute("SELECT tenant_id FROM circle_members WHERE circle_id = ?", (circle_id,))]
+
+
+def create_poll(circle_id: str, tenant_id: str, question: str, options: list[str], closes_at: int) -> int:
+    with get_conn() as conn:
+        return conn.execute("INSERT INTO polls (circle_id, tenant_id, question, options_json, closes_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            (circle_id, tenant_id, question, json.dumps(options), closes_at, int(time.time()))).lastrowid
+
+
+def get_poll(poll_id: int) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM polls WHERE id = ?", (poll_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def circle_polls(circle_id: str, viewer: str) -> list[dict]:
+    with get_conn() as conn:
+        out = []
+        for p in conn.execute("SELECT * FROM polls WHERE circle_id = ? ORDER BY id DESC LIMIT 20", (circle_id,)):
+            p = dict(p)
+            p["options"] = json.loads(p.pop("options_json"))
+            counts = dict(conn.execute("SELECT choice, COUNT(*) FROM poll_votes WHERE poll_id = ? GROUP BY choice", (p["id"],)).fetchall())
+            p["votes"] = [counts.get(i, 0) for i in range(len(p["options"]))]
+            mine = conn.execute("SELECT choice FROM poll_votes WHERE poll_id = ? AND tenant_id = ?", (p["id"], viewer)).fetchone()
+            p["my_vote"] = mine["choice"] if mine else None
+            p["closed"] = p["closes_at"] <= time.time()
+            out.append(p)
+        return out
+
+
+def vote(poll_id: int, tenant_id: str, choice: int) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT OR REPLACE INTO poll_votes (poll_id, tenant_id, choice) VALUES (?, ?, ?)", (poll_id, tenant_id, choice))
+
+
+def delete_poll(poll_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM polls WHERE id = ?", (poll_id,))
+
+
+def scheduled_messages_from(tenant_id: str) -> list[dict]:
+    """Time-capsule messages this account sent that are not delivered yet (one row per send)."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT MIN(m.id) AS id, m.text, m.deliver_at, m.circle_id, c.name AS circle_name, COUNT(*) AS recipients "
+            "FROM messages m LEFT JOIN circles c ON c.id = m.circle_id WHERE m.from_tenant = ? AND m.deliver_at > ? "
+            "GROUP BY m.text, m.deliver_at, m.circle_id ORDER BY m.deliver_at", (tenant_id, int(time.time())))]
+
+
+def cancel_scheduled(tenant_id: str, message_id: int) -> int:
+    with get_conn() as conn:
+        m = conn.execute("SELECT text, deliver_at, circle_id FROM messages WHERE id = ? AND from_tenant = ? AND deliver_at > ?",
+                         (message_id, tenant_id, int(time.time()))).fetchone()
+        if not m:
+            return 0
+        return conn.execute("DELETE FROM messages WHERE from_tenant = ? AND text = ? AND deliver_at = ? AND circle_id IS ?",
+                            (tenant_id, m["text"], m["deliver_at"], m["circle_id"])).rowcount

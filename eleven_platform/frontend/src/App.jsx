@@ -493,7 +493,7 @@ export default function App() {
         )}
 
         {tab === 'billing' && <Billing req={req} notify={notify} token={token} />}
-        {tab === 'circle' && <Circles req={req} notify={notify} devices={devices} me={tenant?.tenant_id} />}
+        {tab === 'circle' && <Circles req={req} notify={notify} devices={devices} me={tenant?.tenant_id} token={token} />}
 
         {tab === 'mesh' && (
           <div className="grid-2">

@@ -357,6 +357,9 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"]}},
     {"name": "search_conversations", "description": "Find what the owner said or asked earlier, by a few key words (\"what did I say about the doctor\").",
      "parameters": {"type": "object", "properties": {"words": {"type": "string", "description": "1 to 3 key words"}}, "required": ["words"]}},
+    {"name": "circle_story", "description": "Tell the story of one of the owner's circles (college batch, friends, family) from the memories its members shared, or play a random memory. Use for \"tell our college story\", \"play a memory from College Gang\".",
+     "parameters": {"type": "object", "properties": {"circle": {"type": "string", "description": "circle name, empty if not said"},
+                                                    "mode": {"type": "string", "enum": ["story", "memory"]}}, "required": ["mode"]}},
     {"name": "mute_mic", "description": "Turn the robot's microphone off for privacy. Only the button on the robot or the app turns it back on.",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "get_weather", "description": "Live weather for a city (the home city if none is said).",
@@ -506,6 +509,34 @@ async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict)
         r = rows[0]
         when = datetime.fromtimestamp(r["created_at"], IST).strftime("%B %d").replace(" 0", " ")
         return f"On {when} you said: {r['user_text']}. And I answered: {r['reply_text']}"
+    if name == "circle_story":
+        circles = db.my_circles(tid)
+        want = str(args.get("circle") or "").lower().strip()
+        c = (next((x for x in circles if want and want in x["name"].lower()), None)
+             or next((x for x in circles if x["kind"] == "graduation"), None) or (circles[0] if circles else None))
+        if not c:
+            return "You are not in any circle yet. Create or join one in the app."
+        items = [i for i in db.vault_list(c["id"], tid) if not i["locked"] and not i["archived"]]
+        if args.get("mode") == "memory":
+            pick = [i for i in items if i["kind"] in ("note", "voice") or i["caption"]]
+            if not pick:
+                return f"{c['name']} has no memories in its vault yet."
+            import random
+            asyncio.create_task(play_vault_item(did, random.choice(pick)))
+            return ""
+        lines = [f"{datetime.fromtimestamp(i['taken_at'], IST):%B %Y}, {i['by_name']}: {i['caption']}" for i in reversed(items) if i["caption"]][-40:]
+        if not lines:
+            return f"{c['name']} has no memories with captions yet. Add some in the app."
+        about = f"{c['name']}" + (f", {c['college']} {c['batch']} batch of {c['grad_year']}" if c["kind"] == "graduation" else "")
+        try:
+            prompt = (f"Tell a warm spoken story (under 120 words, no lists) of the group {about} "
+                      "from these shared memories, in time order, naming who shared what.")
+            story = await asyncio.to_thread(lambda: "".join(x for x in llm.stream_reply(
+                llm_config(), prompt, [{"role": "user", "content": "\n".join(lines)}]) if isinstance(x, str)))
+        except Exception as exc:
+            log.error("circle story failed: %s", exc)
+            return "Sorry, I could not tell the story right now."
+        return story.strip()
     if name == "mute_mic":
         db.set_device_audio_state(tid, did, muted=True)
         await ws.send_text(json.dumps({"type": "config", "muted": True}))
@@ -739,7 +770,7 @@ def message_targets(ten: dict, to: str, from_device: str = "") -> tuple[str, lis
     return "", []
 
 
-async def send_robot_message(ten: dict, to: str, text: str, from_device: str = "") -> dict:
+async def send_robot_message(ten: dict, to: str, text: str, from_device: str = "", deliver_at: int = 0) -> dict:
     text = re.sub(r"\s+", " ", text).strip()[:300]
     if not text:
         return {"ok": False, "say": "What should the message say?"}
@@ -752,11 +783,16 @@ async def send_robot_message(ten: dict, to: str, text: str, from_device: str = "
     live = 0
     for t in targets:
         db.add_message(t["to_tenant"], ten["owner_name"], text, from_tenant=ten["tenant_id"],
-                       circle_id=t["circle_id"], to_device=t["to_device"])
+                       circle_id=t["circle_id"], to_device=t["to_device"], deliver_at=deliver_at)
+        if deliver_at > time.time():
+            continue
         for d in db.list_devices(t["to_tenant"]):
             if d["device_id"] in ACTIVE_DEVICES:
                 live += 1
                 asyncio.create_task(deliver_messages(d["device_id"]))
+    if deliver_at > time.time():
+        when = datetime.fromtimestamp(deliver_at, IST).strftime("%d %B %Y, %I:%M %p").lstrip("0")
+        return {"ok": True, "say": f"Message for {name} saved. It will be delivered on {when}."}
     log.info("message from account %s to %d accounts (%d robots online)", ten["tenant_id"], len(targets), live)
     return {"ok": True, "say": f"Message sent to {name}." if live else
             f"Message saved. {name} will hear it when their robot is online."}
@@ -864,6 +900,9 @@ async def automation_loop() -> None:
                         asyncio.create_task(deliver_messages(did))
             if now_ts % 3600 < 5:
                 asyncio.create_task(scan_facts_all())
+            if hhmm >= "09:00" and db.get_setting("daily_done", "") != today:
+                db.set_setting("daily_done", today)
+                await asyncio.to_thread(daily_circle_jobs, now_dt)
         except Exception as exc:
             log.exception("scheduler failed: %s", exc)
         await asyncio.sleep(5.0)
@@ -1171,6 +1210,321 @@ def api_admin_speech_set(body: SpeechBody, ten: dict = Depends(require_admin)):
     TTS_CACHE.clear()
     log.warning("speech set to %s / %s by super admin %s", body.stt, body.tts, ten["email"])
     return speech_status()
+
+
+# ===================== Shared Memory Vault =====================
+VAULT_MAX_FILE = 50 * 1024 * 1024
+VAULT_TYPES = {
+    "photo": ("image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"),
+    "video": ("video/mp4", "video/webm", "video/quicktime"),
+    "voice": ("audio/webm", "audio/ogg", "audio/mpeg", "audio/mp4", "audio/wav", "audio/x-m4a", "audio/aac"),
+}
+REACTIONS = ("❤️", "😂", "😮", "😢", "👏", "🎉")
+
+
+def vault_access(item_id: int, ten: dict, manage: bool = False) -> tuple[dict, str]:
+    """(item, my role). manage=True: uploader, circle owner or admin only."""
+    it = db.vault_item(item_id)
+    role = it and db.member_role(it["circle_id"], ten["tenant_id"])
+    if not role:
+        raise HTTPException(status_code=404, detail="Not found")
+    if manage and it["tenant_id"] != ten["tenant_id"] and role not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only the person who added it or a circle admin can do that")
+    return it, role
+
+
+@app.get("/api/circles/{cid}/vault")
+def api_vault(cid: str, deleted: bool = False, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    return {"items": db.vault_list(cid, ten["tenant_id"], deleted), "used": db.vault_used(cid),
+            "quota": db.VAULT_MB * 1024 * 1024, "reactions": REACTIONS}
+
+
+@app.post("/api/vault/upload/{cid}")
+async def api_vault_upload(cid: str, request: Request, kind: str, caption: str = "", taken_at: int = 0, unlock_at: int = 0,
+                           ten: dict = Depends(get_current_tenant)):
+    """Body = the file itself (Content-Type = its type); a note has no body, its text is the caption."""
+    require_role(cid, ten)
+    caption = re.sub(r"\s+", " ", caption).strip()[:500 if kind == "note" else 300]
+    mime = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    data = b"" if kind == "note" else await request.body()
+    if kind == "note":
+        if not caption:
+            raise HTTPException(status_code=400, detail="Write something")
+    elif kind not in VAULT_TYPES or mime not in VAULT_TYPES[kind]:
+        raise HTTPException(status_code=400, detail="Use a photo (JPG, PNG, WebP, HEIC), video (MP4, WebM, MOV) or voice note")
+    elif not data or len(data) > VAULT_MAX_FILE:
+        raise HTTPException(status_code=413, detail="Files can be up to 50 MB")
+    if db.vault_used(cid) + len(data) > db.VAULT_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="This circle's vault is full. Delete something first.")
+    now = time.time()
+    if unlock_at and not (now < unlock_at < now + 30 * 365 * 86400):
+        raise HTTPException(status_code=400, detail="A time capsule opens in the future")
+    if taken_at and not (0 < taken_at <= now + 86400):
+        taken_at = 0
+    item_id = db.add_vault_item(cid, ten["tenant_id"], ten["owner_name"], kind, mime, data, caption, taken_at, unlock_at)
+    return {"id": item_id}
+
+
+@app.get("/api/vault/{item_id}/file")
+def api_vault_file(item_id: int, ten: dict = Depends(get_current_tenant)):
+    from fastapi.responses import FileResponse
+    it, _ = vault_access(item_id, ten)
+    if it["kind"] == "note" or it["deleted_at"] and it["tenant_id"] != ten["tenant_id"] and db.member_role(it["circle_id"], ten["tenant_id"]) not in ("owner", "admin"):
+        raise HTTPException(status_code=404, detail="Not found")
+    if it["unlock_at"] > time.time() and it["tenant_id"] != ten["tenant_id"]:
+        raise HTTPException(status_code=403, detail="This time capsule is still locked")
+    return FileResponse(db.vault_path(it["circle_id"], it["id"]), media_type=it["mime"],
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+
+class VaultEditBody(BaseModel):
+    caption: str | None = Field(None, max_length=500)
+    archived: bool | None = None
+    taken_at: int | None = Field(None, gt=0)
+
+
+@app.put("/api/vault/{item_id}")
+def api_vault_edit(item_id: int, body: VaultEditBody, ten: dict = Depends(get_current_tenant)):
+    vault_access(item_id, ten, manage=True)
+    db.update_vault_item(item_id, caption=body.caption, archived=None if body.archived is None else int(body.archived), taken_at=body.taken_at)
+    return {"ok": True}
+
+
+@app.delete("/api/vault/{item_id}")
+def api_vault_delete(item_id: int, ten: dict = Depends(get_current_tenant)):
+    """Moves to Recently deleted; gone for good after 30 days."""
+    vault_access(item_id, ten, manage=True)
+    db.update_vault_item(item_id, deleted_at=int(time.time()))
+    return {"ok": True}
+
+
+@app.post("/api/vault/{item_id}/restore")
+def api_vault_restore(item_id: int, ten: dict = Depends(get_current_tenant)):
+    vault_access(item_id, ten, manage=True)
+    db.update_vault_item(item_id, deleted_at=0)
+    return {"ok": True}
+
+
+class CommentBody(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+
+
+@app.post("/api/vault/{item_id}/comments")
+def api_vault_comment(item_id: int, body: CommentBody, ten: dict = Depends(get_current_tenant)):
+    it, _ = vault_access(item_id, ten)
+    if it["unlock_at"] > time.time() or it["deleted_at"]:
+        raise HTTPException(status_code=400, detail="You cannot comment on this yet")
+    db.add_vault_comment(item_id, ten["tenant_id"], ten["owner_name"], body.text.strip())
+    return {"ok": True}
+
+
+@app.delete("/api/vault/{item_id}/comments/{comment_id}")
+def api_vault_comment_delete(item_id: int, comment_id: int, ten: dict = Depends(get_current_tenant)):
+    _, role = vault_access(item_id, ten)
+    if not db.delete_vault_comment(comment_id, ten["tenant_id"], role in ("owner", "admin")):
+        raise HTTPException(status_code=404, detail="Comment not found")
+    return {"ok": True}
+
+
+class ReactionBody(BaseModel):
+    emoji: str = Field("", max_length=8)
+
+
+@app.put("/api/vault/{item_id}/reaction")
+def api_vault_react(item_id: int, body: ReactionBody, ten: dict = Depends(get_current_tenant)):
+    it, _ = vault_access(item_id, ten)
+    if body.emoji and body.emoji not in REACTIONS or it["unlock_at"] > time.time():
+        raise HTTPException(status_code=400, detail="Not allowed")
+    db.set_vault_reaction(item_id, ten["tenant_id"], body.emoji)
+    return {"ok": True}
+
+
+class PlayBody(BaseModel):
+    device_id: str = Field("", max_length=40)
+
+
+async def play_vault_item(device_id: str, it: dict) -> bool:
+    """Voice notes and videos: their sound; notes and photos: read the text out."""
+    when = datetime.fromtimestamp(it["taken_at"], IST).strftime("%B %Y")
+    if it["kind"] in ("voice", "video"):
+        entry = ACTIVE_DEVICES.get(device_id)
+        if not entry:
+            return False
+        res = await asyncio.to_thread(subprocess.run, ["ffmpeg", "-loglevel", "error", "-i", db.vault_path(it["circle_id"], it["id"]),
+                                      "-vn", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-t", "600", "pipe:1"], capture_output=True)
+        if res.returncode != 0 or not res.stdout:
+            return await push_tts_to_device(device_id, "Sorry, I could not play that recording.")
+        await push_tts_to_device(device_id, f"A {'voice note' if it['kind'] == 'voice' else 'video'} from {it['by_name']}, {when}.")
+        entry["state"]["turn"] = (entry["state"].get("turn") or 0) + 1
+        await send_pcm_turn(entry["ws"], entry["state"]["turn"], res.stdout, entry["state"])
+        return True
+    what = "A note" if it["kind"] == "note" else "A photo"
+    return await push_tts_to_device(device_id, f"{what} from {it['by_name']}, {when}. {it['caption']}", gesture="wave")
+
+
+@app.post("/api/vault/{item_id}/play")
+async def api_vault_play(item_id: int, body: PlayBody, ten: dict = Depends(get_current_tenant)):
+    it, _ = vault_access(item_id, ten)
+    if it["unlock_at"] > time.time() or it["deleted_at"]:
+        raise HTTPException(status_code=400, detail="This is not open yet")
+    mine = [d["device_id"] for d in db.list_devices(ten["tenant_id"]) if d["device_id"] in ACTIVE_DEVICES]
+    did = body.device_id if body.device_id in mine else (mine[0] if mine else "")
+    if not did:
+        raise HTTPException(status_code=409, detail="None of your robots is online")
+    asyncio.create_task(play_vault_item(did, it))
+    return {"ok": True}
+
+
+@app.get("/api/circles/{cid}/vault/export")
+def api_vault_export(cid: str, ten: dict = Depends(get_current_tenant)):
+    """Zip of every open item plus memories.csv (dates, who, captions, comments)."""
+    import csv, io, tempfile, zipfile
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+    require_role(cid, ten)
+    c = db.circle_detail(cid, ten["tenant_id"])
+    items = [i for i in db.vault_list(cid, ten["tenant_id"]) if not i["locked"]]
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/heic": "heic", "image/heif": "heif",
+           "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "audio/webm": "webm", "audio/ogg": "ogg",
+           "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/wav": "wav", "audio/x-m4a": "m4a", "audio/aac": "aac"}
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+    csv_buf = io.StringIO()
+    w = csv.writer(csv_buf)
+    w.writerow(["date", "by", "kind", "file", "caption", "comments"])
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:  # photos and videos are already compressed
+        for i in items:
+            day = datetime.fromtimestamp(i["taken_at"], IST).strftime("%Y-%m-%d")
+            name = ""
+            if i["kind"] != "note" and os.path.exists(db.vault_path(cid, i["id"])):
+                name = f"{day}_{i['id']}.{ext.get(i['mime'], 'bin')}"
+                z.write(db.vault_path(cid, i["id"]), name)
+            w.writerow([day, i["by_name"], i["kind"], name, i["caption"], " | ".join(f"{x['by_name']}: {x['text']}" for x in i["comments"])])
+        z.writestr("memories.csv", csv_buf.getvalue())
+    tmp.close()
+    safe = re.sub(r"[^\w-]+", "_", c["name"])[:40] or "circle"
+    return FileResponse(tmp.name, media_type="application/zip", filename=f"{safe}_memories.zip",
+                        background=BackgroundTask(os.remove, tmp.name))
+
+
+# ===================== Convocation: dates, polls, time-capsule messages =====================
+class DateBody(BaseModel):
+    label: str = Field(min_length=2, max_length=80)
+    month: int = Field(ge=1, le=12)
+    day: int = Field(ge=1, le=31)
+
+
+@app.get("/api/circles/{cid}/dates")
+def api_dates(cid: str, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    return {"dates": db.circle_dates(cid)}
+
+
+@app.post("/api/circles/{cid}/dates")
+def api_date_add(cid: str, body: DateBody, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    try:
+        datetime(2024, body.month, body.day)  # leap year: 29 Feb allowed
+    except ValueError:
+        raise HTTPException(status_code=400, detail="That date does not exist")
+    if len(db.circle_dates(cid)) >= 200:
+        raise HTTPException(status_code=400, detail="Too many dates in this circle")
+    db.add_circle_date(cid, ten["tenant_id"], body.label.strip(), body.month, body.day)
+    return {"dates": db.circle_dates(cid)}
+
+
+@app.delete("/api/circles/{cid}/dates/{date_id}")
+def api_date_delete(cid: str, date_id: int, ten: dict = Depends(get_current_tenant)):
+    role = require_role(cid, ten)
+    d = next((x for x in db.circle_dates(cid) if x["id"] == date_id), None)
+    if not d or (d["tenant_id"] != ten["tenant_id"] and role not in ("owner", "admin")):
+        raise HTTPException(status_code=404, detail="Not found")
+    db.delete_circle_date(date_id, cid)
+    return {"dates": db.circle_dates(cid)}
+
+
+class PollBody(BaseModel):
+    question: str = Field(min_length=3, max_length=200)
+    options: list[str] = Field(min_length=2, max_length=6)
+    days: int = Field(7, ge=1, le=60)
+
+
+class VoteBody(BaseModel):
+    choice: int = Field(ge=0, le=5)
+
+
+@app.get("/api/circles/{cid}/polls")
+def api_polls(cid: str, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    return {"polls": db.circle_polls(cid, ten["tenant_id"])}
+
+
+@app.post("/api/circles/{cid}/polls")
+def api_poll_create(cid: str, body: PollBody, ten: dict = Depends(get_current_tenant)):
+    require_role(cid, ten)
+    opts = [o.strip()[:80] for o in body.options if o.strip()]
+    if len(opts) < 2 or len(set(o.lower() for o in opts)) != len(opts):
+        raise HTTPException(status_code=400, detail="Give at least two different options")
+    db.create_poll(cid, ten["tenant_id"], body.question.strip(), opts, int(time.time()) + body.days * 86400)
+    c = db.circle_detail(cid, ten["tenant_id"])
+    for m in db.circle_member_ids(cid):
+        if m != ten["tenant_id"] and not db.is_blocked(ten["tenant_id"], m):
+            db.add_message(m, ten["owner_name"], f"New poll: {body.question.strip()} Vote in the app.", from_tenant=ten["tenant_id"], circle_id=cid)
+    return {"polls": db.circle_polls(cid, ten["tenant_id"]), "circle": c["name"]}
+
+
+@app.post("/api/polls/{poll_id}/vote")
+def api_poll_vote(poll_id: int, body: VoteBody, ten: dict = Depends(get_current_tenant)):
+    p = db.get_poll(poll_id)
+    if not p or not db.member_role(p["circle_id"], ten["tenant_id"]):
+        raise HTTPException(status_code=404, detail="Poll not found")
+    if p["closes_at"] <= time.time() or body.choice >= len(json.loads(p["options_json"])):
+        raise HTTPException(status_code=400, detail="This poll is closed" if p["closes_at"] <= time.time() else "Pick an option")
+    db.vote(poll_id, ten["tenant_id"], body.choice)
+    return {"polls": db.circle_polls(p["circle_id"], ten["tenant_id"])}
+
+
+@app.delete("/api/polls/{poll_id}")
+def api_poll_delete(poll_id: int, ten: dict = Depends(get_current_tenant)):
+    p = db.get_poll(poll_id)
+    role = p and db.member_role(p["circle_id"], ten["tenant_id"])
+    if not role or (p["tenant_id"] != ten["tenant_id"] and role not in ("owner", "admin")):
+        raise HTTPException(status_code=404, detail="Poll not found")
+    db.delete_poll(poll_id)
+    return {"ok": True}
+
+
+@app.get("/api/messages/scheduled")
+def api_scheduled(ten: dict = Depends(get_current_tenant)):
+    return {"scheduled": db.scheduled_messages_from(ten["tenant_id"])}
+
+
+@app.delete("/api/messages/scheduled/{mid}")
+def api_scheduled_cancel(mid: int, ten: dict = Depends(get_current_tenant)):
+    if not db.cancel_scheduled(ten["tenant_id"], mid):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"ok": True}
+
+
+def daily_circle_jobs(now: datetime) -> int:
+    """Once a day at 9 am: birthdays and anniversaries, time capsules that opened, vault clean-up."""
+    sent = 0
+    for d in db.dates_on(now.month, now.day):
+        c = db.circle_detail(d["circle_id"], d["tenant_id"]) or {}
+        for m in db.circle_member_ids(d["circle_id"]):
+            db.add_message(m, "Harikson", f"Today: {d['label']}!", circle_id=d["circle_id"])
+            sent += 1
+    since = int(db.get_setting("capsules_checked_at", 0) or 0) or int(now.timestamp()) - 86400
+    with db.get_conn() as conn:
+        opened = [dict(r) for r in conn.execute("SELECT circle_id, by_name FROM vault_items WHERE unlock_at > ? AND unlock_at <= ? "
+                                                 "AND deleted_at = 0", (since, int(now.timestamp())))]
+    db.set_setting("capsules_checked_at", int(now.timestamp()))
+    for it in opened:
+        for m in db.circle_member_ids(it["circle_id"]):
+            db.add_message(m, "Harikson", f"A time capsule from {it['by_name']} opened today. Look in the vault.", circle_id=it["circle_id"])
+            sent += 1
+    db.purge_vault()
+    return sent
 
 
 # ===================== Billing (Cashfree) =====================
@@ -1636,11 +1990,14 @@ def api_inbox_delete(mid: int, ten: dict = Depends(get_current_tenant)):
 class MessageBody(BaseModel):
     to: str = Field(min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=300)
+    deliver_at: int = Field(0, ge=0)   # time capsule: deliver later (unix time)
 
 
 @app.post("/api/messages")
 async def api_send_message(body: MessageBody, ten: dict = Depends(get_current_tenant)):
-    r = await send_robot_message(ten, body.to, body.text)
+    if body.deliver_at and not (time.time() < body.deliver_at < time.time() + 20 * 365 * 86400):
+        raise HTTPException(status_code=400, detail="Pick a time in the future (up to 20 years)")
+    r = await send_robot_message(ten, body.to, body.text, deliver_at=body.deliver_at)
     if not r["ok"]:
         raise HTTPException(status_code=400, detail=r["say"])
     return {"ok": True, "detail": r["say"]}
