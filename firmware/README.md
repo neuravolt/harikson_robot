@@ -116,5 +116,12 @@ the robot speaks. The sticker holds no secret.
 
 ## Opus
 
-About 30 kbit/s instead of 256. Off by default: install an Opus library (`opus.h`) in the Arduino IDE, then set
-`#define USE_OPUS 1`. With 0 the robot sends raw PCM as before. Used only after the server's `welcome` says `"audio":"opus"`.
+About 30 kbit/s instead of 256. Off by default; with `USE_OPUS 0` the robot sends raw PCM as before.
+
+1. Arduino IDE: Sketch > Include Library > Add .ZIP Library > `arduino-libopus.zip`
+   (https://github.com/pschatzmann/arduino-libopus, commit `bae0f857`, Opus 1.3.1)
+2. In `Prabhu_WS_Client.ino`: `#define USE_OPUS 1`, then upload. Serial shows `[AUDIO] Opus` after login.
+
+Size with Opus: 54% of the app slot, 56% with TLS. Used only after the server's `welcome` says `"audio":"opus"`.
+Call the encoder and decoder only from `loop()`: this library keeps one shared work buffer.
+Its author has retired it for `codec-opus`; this commit compiles and talks to our server, so there is no need to move now.
