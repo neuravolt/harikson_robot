@@ -460,6 +460,7 @@ def init_db() -> None:
             "firmware_releases": [("rollout", "INTEGER NOT NULL DEFAULT 100"), ("paused", "INTEGER NOT NULL DEFAULT 0")],
             "vault_items": [("removed", "INTEGER NOT NULL DEFAULT 0")],  # by support: members cannot restore it
             "circles": [("suspended", "INTEGER NOT NULL DEFAULT 0")],
+            "polls": [("reunion_json", "TEXT NOT NULL DEFAULT ''")],  # {place, dates, fixed, time} when it plans a reunion
             "memories": [("approved", "INTEGER NOT NULL DEFAULT 1"), ("profile_id", "INTEGER NOT NULL DEFAULT 0")],
             "conversations": [("profile_id", "INTEGER NOT NULL DEFAULT 0")],
             "messages": [("deliver_at", "INTEGER NOT NULL DEFAULT 0"), ("audio", "TEXT NOT NULL DEFAULT ''"),
@@ -1679,10 +1680,16 @@ def circle_member_ids(circle_id: str) -> list[str]:
         return [r["tenant_id"] for r in conn.execute("SELECT tenant_id FROM circle_members WHERE circle_id = ?", (circle_id,))]
 
 
-def create_poll(circle_id: str, tenant_id: str, question: str, options: list[str], closes_at: int) -> int:
+def create_poll(circle_id: str, tenant_id: str, question: str, options: list[str], closes_at: int, reunion: dict | None = None) -> int:
     with get_conn() as conn:
-        return conn.execute("INSERT INTO polls (circle_id, tenant_id, question, options_json, closes_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                            (circle_id, tenant_id, question, json.dumps(options), closes_at, int(time.time()))).lastrowid
+        return conn.execute("INSERT INTO polls (circle_id, tenant_id, question, options_json, closes_at, created_at, reunion_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (circle_id, tenant_id, question, json.dumps(options), closes_at, int(time.time()), json.dumps(reunion) if reunion else "")).lastrowid
+
+
+def fix_reunion(poll_id: int, plan: dict) -> None:
+    """The day is decided: voting ends."""
+    with get_conn() as conn:
+        conn.execute("UPDATE polls SET reunion_json = ?, closes_at = MIN(closes_at, ?) WHERE id = ?", (json.dumps(plan), int(time.time()), poll_id))
 
 
 def get_poll(poll_id: int) -> dict | None:
@@ -1697,6 +1704,7 @@ def circle_polls(circle_id: str, viewer: str) -> list[dict]:
         for p in conn.execute("SELECT * FROM polls WHERE circle_id = ? ORDER BY id DESC LIMIT 20", (circle_id,)):
             p = dict(p)
             p["options"] = json.loads(p.pop("options_json"))
+            p["reunion"] = json.loads(p.pop("reunion_json") or "null")
             counts = dict(conn.execute("SELECT choice, COUNT(*) FROM poll_votes WHERE poll_id = ? GROUP BY choice", (p["id"],)).fetchall())
             p["votes"] = [counts.get(i, 0) for i in range(len(p["options"]))]
             mine = conn.execute("SELECT choice FROM poll_votes WHERE poll_id = ? AND tenant_id = ?", (p["id"], viewer)).fetchone()

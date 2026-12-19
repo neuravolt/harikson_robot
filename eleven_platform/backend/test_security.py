@@ -910,4 +910,30 @@ assert any(a["actor"] == "p1@x.in" and a["detail"] == "not an admin" for a in lo
 assert "wrong-pass" not in json.dumps(log_) and "pw-123456" not in json.dumps(log_)
 assert {h["name"] for h in J("get", "/api/admin/health", BOSS).json()["checks"]} >= {"Disk", "Last backup", "Email"}
 
+# Reunion by voice: plan, vote, status, fix; only members, only the planner or an admin fixes
+tP, tQ, tR = [(h, tid_of(h)) for h in (auth(f"reu{i}@x.in") for i in range(3))]
+rc = db.create_circle(tP[1], "Hostel Gang")["id"]
+assert c.post("/api/circles/join", json={"code": db.circle_detail(rc, tP[1])["invite_code"]}, headers=tQ[0]).status_code == 200
+day = lambda n: (server.datetime.now(server.IST) + server.timedelta(days=n)).strftime("%Y-%m-%d")  # noqa: E731
+reu = lambda who, tool, **a: (lambda f: asyncio.run(f()))(lambda: _reu(who, tool, a))  # noqa: E731
+async def _reu(who, tool, a): return server.reunion_tool(db.get_tenant_by_id(who[1]), tool, a)
+assert "Join or create" in reu(tR, "plan_reunion", dates=[day(20), day(27)])
+assert "two possible days" in reu(tP, "plan_reunion", dates=[day(20), day(-3), "soon", day(20)])
+assert "two possible days" in reu(tP, "plan_reunion", dates="2027")
+assert "could not find" in reu(tP, "plan_reunion", circle="Nobody", dates=[day(20), day(27)])
+assert "I asked 1 person in Hostel Gang" in reu(tP, "plan_reunion", circle="hostel gang circle", place="Goa", dates=[day(27), day(20)])
+assert "planning a reunion in Goa" in db.unheard_messages(tQ[1])[0]["text"] and not db.unheard_messages(tP[1])
+assert "Nobody has voted" in reu(tP, "reunion_status") and "no clear winner" in reu(tP, "fix_reunion")
+assert "days to choose from" in reu(tQ, "vote_reunion", date=day(21)) and "is in" in reu(tQ, "vote_reunion", date=day(27))
+assert "has 1 vote" in reu(tP, "reunion_status") and "1 still to vote" in reu(tP, "reunion_status")
+assert "Only the person" in reu(tQ, "fix_reunion")
+assert "Done. Hostel Gang reunion in Goa" in reu(tP, "fix_reunion", time="17:00") and "already fixed" in reu(tQ, "vote_reunion", date=day(20))
+pl = c.get(f"/api/circles/{rc}/polls", headers=tQ[0]).json()["polls"][0]
+assert pl["reunion"]["fixed"] == day(27) and pl["reunion"]["time"] == "17:00" and pl["closed"]
+assert "at 17:00" in reu(tQ, "reunion_status")
+with db.get_conn() as conn:
+    later = conn.execute("SELECT to_tenant, deliver_at FROM messages WHERE circle_id = ? AND deliver_at > ?", (rc, int(time.time()) + 86400)).fetchall()
+assert {r[0] for r in later} == {tP[1], tQ[1]}
+assert reu(tR, "reunion_status").startswith("Join or create")
+
 print("all security checks passed")

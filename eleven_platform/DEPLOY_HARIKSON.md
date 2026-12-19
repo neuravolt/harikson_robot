@@ -179,3 +179,5 @@ Transcripts go to the speech provider and summaries to the AI provider chosen in
 Live audio passes through this server (nothing is stored; only who, when and how long). One call uses about
 256 kbit/s in and 256 kbit/s out per listener while someone talks. A restart or deploy ends running calls.
 `HARIKSON_CALL_RMS` (default 150) is how loud a voice must be to count as talking.
+`HARIKSON_DUPLEX=0` makes every call one side at a time, if the robots echo. Robots with Opus firmware use about
+30 kbit/s instead of 256; the server needs `libopus0` (installed with ffmpeg) and falls back to raw audio without it.

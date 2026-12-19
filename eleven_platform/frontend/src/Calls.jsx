@@ -28,7 +28,7 @@ export default function Calls({ req, notify, devices, people, when }) {
   return (
     <div className="card" style={{ marginTop: 18 }}>
       <div className="card-title"><h3>Calls</h3></div>
-      <p className="muted">Your robot calls theirs. Say "Eleven, call Sunita". When it rings, say "answer" or "decline". In a call, say "Eleven", then "end call", "mute" or "unmute". One side talks at a time. Calls are not recorded.</p>
+      <p className="muted">Your robot calls theirs. Say "Harikson, call Sunita". When it rings, say "answer" or "decline". In a call, say "Harikson", then "end call", "mute" or "unmute". In a group, one side talks at a time. Calls are not recorded.</p>
 
       {data.live.map(c => c.mine.map(m => (
         <div className="list-row between" key={c.id + m.device_id} role="status">

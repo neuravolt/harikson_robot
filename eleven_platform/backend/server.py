@@ -37,6 +37,7 @@ import requests
 
 import billing
 import llm
+import opus
 import push
 import speech
 import usage
@@ -316,7 +317,7 @@ def _system_prompt(tenant: dict, volume: int | None = None) -> str:
         + "in 1 to 2 short spoken sentences with no markdown or symbols. "
         "Use conversation history to understand follow-up questions and pronouns. "
         "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures, live weather "
-        "memory, messages and calls to family. Save a memory only when the owner asks you to remember something. "
+        "memory, messages, calls and reunion plans with family and friends. Save a memory only when the owner asks you to remember something. "
         "Never say you did one of these without calling its tool. When you call a tool, do not describe the action "
         "yourself: the robot speaks the confirmation. Numbers inside a question (like 50 percent of 200) are not volume commands."
     )
@@ -371,6 +372,18 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"to": {"type": "string", "description": "robot name, person's name or circle name"}}, "required": ["to"]}},
     {"name": "call_back", "description": "Call the last caller again, or rejoin the call that was just left (\"call back\", \"reconnect\", \"redial\").",
      "parameters": {"type": "object", "properties": {}}},
+    {"name": "plan_reunion", "description": "Plan a reunion or get-together with a circle: everyone is asked to vote on the dates (\"plan a reunion with College Gang in Goa on 16 or 23 January\").",
+     "parameters": {"type": "object", "properties": {
+         "circle": {"type": "string", "description": "circle name; leave out if not said"},
+         "place": {"type": "string", "description": "where; leave out if not said"},
+         "dates": {"type": "array", "items": {"type": "string"}, "description": "2 to 6 possible days, each YYYY-MM-DD"}}, "required": ["dates"]}},
+    {"name": "vote_reunion", "description": "Vote for a day of a planned reunion (\"vote for the 16th\", \"I can come on 23 January\").",
+     "parameters": {"type": "object", "properties": {"circle": {"type": "string"}, "date": {"type": "string", "description": "YYYY-MM-DD"}}, "required": ["date"]}},
+    {"name": "reunion_status", "description": "How the reunion plan stands: votes, leading day, final day.",
+     "parameters": {"type": "object", "properties": {"circle": {"type": "string"}}}},
+    {"name": "fix_reunion", "description": "The organiser decides the final day and tells everyone (\"fix the reunion\", \"finalise the 16th at 5 pm\").",
+     "parameters": {"type": "object", "properties": {"circle": {"type": "string"}, "date": {"type": "string", "description": "YYYY-MM-DD; leave out for the day with most votes"},
+                                                     "time": {"type": "string", "description": "24-hour HH:MM, optional"}, "place": {"type": "string"}}}},
     {"name": "set_away", "description": "Receptionist: when the owner is going out or is busy, hold messages silently and tell senders. Turn off when they are back (\"I am back\").",
      "parameters": {"type": "object", "properties": {"on": {"type": "boolean"}, "note": {"type": "string", "description": "what to tell senders, e.g. back at 6; optional"}}, "required": ["on"]}},
     {"name": "switch_profile", "description": "A family member says who they are to open their private memory (\"I am Priya\", \"this is Rahul\", \"open my profile\").",
@@ -472,7 +485,7 @@ def profile_refuses(tid: str, who: dict | None, tool: str, args: dict) -> str:
             return ""
     if tool in HOUSE_BLOCKED and not (tool == "forget" and who):
         return "Only the owner can do that. Say I am, your name, and then your PIN."
-    if tool in ("send_message", "record_message", "start_call", "call_back") and role != "adult" and not (who and who["can_message"]):
+    if tool in ("send_message", "record_message", "start_call", "call_back", "plan_reunion", "vote_reunion", "fix_reunion") and role != "adult" and not (who and who["can_message"]):
         to = str(args.get("to") or "").lower().strip()
         if not any(d["name"].lower() == to for d in db.list_devices(tid)):  # the family's own robots are always fine
             return ("Please ask a parent to allow messages for you in the app." if role == "minor"
@@ -599,6 +612,8 @@ async def run_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict)
         return f"Recording for {who_to}. Speak now. When you are done, pause and say send. Say cancel to stop."
     if name in ("start_call", "call_back"):
         return (await (start_call(ten, did, str(args.get("to") or "")) if name == "start_call" else call_again(ten, did)))[1]
+    if name in ("plan_reunion", "vote_reunion", "reunion_status", "fix_reunion"):
+        return reunion_tool(ten, name, args)
     if name == "set_away":
         on = bool(args.get("on"))
         db.set_away(tid, on, re.sub(r"\s+", " ", str(args.get("note") or "")).strip()[:120])
@@ -707,7 +722,8 @@ def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict,
 
 
 # ===================== Device Audio Streaming Helpers =====================
-async def send_pcm_turn(ws: WebSocket, turn: int, pcm: bytes, state: dict, follow_up: bool = True) -> None:
+async def send_pcm_turn(ws: WebSocket, turn: int, pcm: bytes, state: dict, follow_up: bool = True, plain: bool = False) -> None:
+    """plain: an ordinary announcement; an incoming call cuts it short."""
     if not pcm:
         await ws.send_text(json.dumps({"type": "turn_end", "turn": turn, "follow_up": follow_up}))
         return
@@ -715,7 +731,7 @@ async def send_pcm_turn(ws: WebSocket, turn: int, pcm: bytes, state: dict, follo
     t_next = time.monotonic()
     chunk_idx = 0
     for i in range(0, len(pcm), FRAME_BYTES):
-        if state["turn"] != turn:
+        if state["turn"] != turn or (plain and state["device_id"] in IN_CALL):
             return
         await ws.send_bytes(pcm[i:i + FRAME_BYTES])
         chunk_idx += 1
@@ -801,7 +817,7 @@ async def push_alarms(device_id: str) -> None:
         log.warning("alarm list to %s failed: %s", device_id, exc)
 
 
-async def push_tts_to_device(device_id: str, text: str, gesture: str | None = None, follow_up: bool = False) -> bool:
+async def push_tts_to_device(device_id: str, text: str, gesture: str | None = None, follow_up: bool = False, message: bool = False) -> bool:
     entry = ACTIVE_DEVICES.get(device_id)
     if not entry:
         return False
@@ -811,12 +827,15 @@ async def push_tts_to_device(device_id: str, text: str, gesture: str | None = No
     state: dict = entry["state"]
     usage.TENANT.set(state["tenant_id"])
     ten = db.get_tenant_by_id(state["tenant_id"]) or {"tts_voice": "en-IN-NeerjaNeural"}
-    turn = (state.get("turn") or 0) + 1000
-    state["turn"] = turn
     if gesture:
         await ws.send_text(json.dumps({"type": "gesture", "name": gesture, "arm": "right"}))
-    pcm = await tts_pcm_async(text, ten["tts_voice"])
-    await send_pcm_turn(ws, turn, pcm, state, follow_up=follow_up)
+    # One sentence at a time: two overlapping ones would end each other, and a call could lose its open mic
+    async with state.setdefault("say", asyncio.Lock()):
+        turn = state["turn"] = (state.get("turn") or 0) + 1000
+        pcm = await tts_pcm_async(text, ten["tts_voice"])
+        await send_pcm_turn(ws, turn, pcm, state, follow_up=follow_up, plain=True)
+    if device_id in IN_CALL:  # cut short by a call: a message waits until it is over, an alarm is said again now
+        return False if message else await call_say(device_id, text, cid=IN_CALL[device_id])
     return True
 
 
@@ -835,9 +854,10 @@ async def push_file_to_device(device_id: str, path: str) -> bool:
     entry = ACTIVE_DEVICES.get(device_id)
     if not entry or not pcm:
         return False
-    turn = entry["state"]["turn"] = (entry["state"].get("turn") or 0) + 1
-    await send_pcm_turn(entry["ws"], turn, pcm, entry["state"], follow_up=False)
-    return entry["state"]["turn"] == turn  # False: someone spoke to the robot meanwhile
+    async with entry["state"].setdefault("say", asyncio.Lock()):
+        turn = entry["state"]["turn"] = (entry["state"].get("turn") or 0) + 1
+        await send_pcm_turn(entry["ws"], turn, pcm, entry["state"], follow_up=False, plain=True)
+    return entry["state"]["turn"] == turn and device_id not in IN_CALL  # False: someone spoke to the robot meanwhile
 
 
 def greeting_for(ten: dict) -> str:
@@ -884,10 +904,10 @@ async def deliver_messages(device_id: str, force: bool = False) -> int:
         for msg in (db.unheard_messages(tid) if force else db.messages_to_announce(device_id)):
             where = f" in {c['name']}" if msg.get("circle_id") and (c := db.circle_detail(msg["circle_id"], tid)) else ""
             if msg["audio"] and os.path.exists(db.voice_path(msg["audio"])):
-                ok = await push_tts_to_device(device_id, f"{'Urgent voice' if msg['urgent'] else 'Voice'} message from {msg['from_name']}{where}.") \
+                ok = await push_tts_to_device(device_id, f"{'Urgent voice' if msg['urgent'] else 'Voice'} message from {msg['from_name']}{where}.", message=True) \
                     and await push_file_to_device(device_id, db.voice_path(msg["audio"]))
             else:
-                ok = await push_tts_to_device(device_id, f"Message from {msg['from_name']}{where}: {msg['text']}")
+                ok = await push_tts_to_device(device_id, f"Message from {msg['from_name']}{where}: {msg['text']}", message=True)
             if not ok:
                 break
             db.mark_heard(tid, [msg["id"]])
@@ -1026,9 +1046,113 @@ async def recording_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str, stat
         await send_pcm_turn(ws, turn, await tts_pcm_async(say, voice), state, follow_up=True)
 
 
+# ---------- Reunions by voice: a poll of dates in a circle, then the organiser fixes the day ----------
+def _day(s: str) -> str:
+    """Valid day from today to two years ahead, else ""."""
+    try:
+        d = datetime.strptime(str(s).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    today = datetime.now(IST).date()
+    return d.isoformat() if today <= d <= today + timedelta(days=730) else ""
+
+
+def _say_day(iso: str) -> str:
+    return datetime.strptime(iso, "%Y-%m-%d").strftime("%A %d %B").replace(" 0", " ")
+
+
+def tell_circle(ten: dict, cid: str, text: str, deliver_at: int = 0, me_too: bool = False) -> int:
+    n = 0
+    for m in db.circle_member_ids(cid):
+        if (me_too or m != ten["tenant_id"]) and not db.is_blocked(ten["tenant_id"], m):
+            db.add_message(m, ten["owner_name"], text, from_tenant=ten["tenant_id"], circle_id=cid, deliver_at=deliver_at)
+            n += 1
+            for d in db.list_devices(m) if not deliver_at and m != ten["tenant_id"] else []:
+                if d["device_id"] in ACTIVE_DEVICES:
+                    asyncio.create_task(deliver_messages(d["device_id"]))
+    return n
+
+
+def reunion_tool(ten: dict, name: str, args: dict) -> str:
+    tid = ten["tenant_id"]
+    want = re.sub(r"\bcircle$", "", str(args.get("circle") or "").lower()).strip()
+    circles = [c for c in db.my_circles(tid) if not c["suspended"]]
+    if not circles:
+        return "Join or create a circle in the app first."
+    named = [c for c in circles if want and (want in c["name"].lower() or c["name"].lower() in want)]
+    if want and not named:
+        return "I could not find that circle."
+    if name != "reunion_status" and (db.get_tenant_by_id(tid) or {}).get("suspended"):
+        return "Your account cannot post to circles right now. See Help in the app."
+    place = re.sub(r"\s+", " ", str(args.get("place") or "")).strip()[:60]
+
+    if name == "plan_reunion":
+        if not named and len(circles) > 1:
+            return "With which circle? You have " + ", ".join(c["name"] for c in circles[:5]) + "."
+        c = (named or circles)[0]
+        raw = args.get("dates")
+        days = sorted({d for x in (raw if isinstance(raw, list) else [])[:10] if (d := _day(x))})[:6]
+        if len(days) < 2:
+            return "Please give at least two possible days that are still to come."
+        where = f" in {place}" if place else ""
+        db.create_poll(c["id"], tid, f"Reunion{where}: which day?", [_say_day(d) for d in days], int(time.time()) + 7 * 86400,
+                       {"place": place, "dates": days})
+        said = ", ".join(_say_day(d) for d in days[:-1]) + " or " + _say_day(days[-1])
+        n = tell_circle(ten, c["id"], f"I am planning a reunion{where} for {c['name']}: {said}. To vote, tell your robot which day suits you, or use the app.")
+        return f"I asked {n} {'person' if n == 1 else 'people'} in {c['name']} to vote: {said}. Voting is open for a week."
+
+    plans = [(c, p) for c in (named or circles) for p in db.circle_polls(c["id"], tid) if p["reunion"]]
+    if not plans:
+        return "There is no reunion plan yet. Say, plan a reunion, with the circle and two or more days."
+    c, p = max(plans, key=lambda x: (not x[1]["reunion"].get("fixed"), x[1]["id"]))  # open plans first, then the newest
+    plan = p["reunion"]
+    days, best = plan["dates"], max(range(len(p["votes"])), key=lambda i: p["votes"][i])
+    where = f" in {plan['place']}" if plan.get("place") else ""
+    if name == "reunion_status":
+        if plan.get("fixed"):
+            return f"The {c['name']} reunion{where} is on {_say_day(plan['fixed'])}{' at ' + plan['time'] if plan.get('time') else ''}."
+        total = sum(p["votes"])
+        if not total:
+            return f"Nobody has voted yet on the {c['name']} reunion. The days are {', '.join(_say_day(d) for d in days)}."
+        left = len(db.circle_member_ids(c["id"])) - total
+        return (f"For the {c['name']} reunion{where}: " + ", ".join(f"{_say_day(d)} has {v} vote{'s' * (v != 1)}" for d, v in zip(days, p["votes"]))
+                + f". {_say_day(days[best])} is leading." * (p["votes"].count(p["votes"][best]) == 1) + (f" {left} still to vote." if left > 0 else ""))
+    if plan.get("fixed"):
+        return f"That reunion is already fixed for {_say_day(plan['fixed'])}."
+    day = _day(args.get("date") or "")
+    if name == "vote_reunion":
+        if p["closed"]:
+            return "Voting on that reunion is over."
+        if day not in days:
+            return "The days to choose from are " + ", ".join(_say_day(d) for d in days) + "."
+        db.vote(p["id"], tid, days.index(day))
+        return f"Your vote for {_say_day(day)} is in."
+    if p["tenant_id"] != tid and c["my_role"] not in ("owner", "admin"):
+        return "Only the person who planned it or a circle admin can fix the day."
+    if args.get("date") and not day:
+        return "That day is not possible."
+    if not day:
+        if p["votes"].count(p["votes"][best]) > 1:
+            return "There is no clear winner. Which day should it be?"
+        day = days[best]
+        if not _day(day):
+            return "The winning day has passed. Which day should it be?"
+    hhmm = str(args.get("time") or "").strip().zfill(5)
+    hhmm = hhmm if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", hhmm) else ""
+    place = place or plan.get("place") or ""
+    db.fix_reunion(p["id"], {**plan, "place": place, "fixed": day, "time": hhmm})
+    text = f"{c['name']} reunion{' in ' + place if place else ''} on {_say_day(day)}{' at ' + hhmm if hhmm else ''}"
+    tell_circle(ten, c["id"], f"It is fixed: {text}.")
+    eve = int((datetime.strptime(day, "%Y-%m-%d").replace(hour=18, tzinfo=IST) - timedelta(days=1)).timestamp())
+    if eve > time.time():
+        tell_circle(ten, c["id"], f"Reminder: tomorrow is the {text}.", deliver_at=eve, me_too=True)
+    return f"Done. {text}. I told everyone" + (" and will remind you all the evening before." if eve > time.time() else ".")
+
+
 # ===================== Robot calls =====================
-# One side talks at a time: the robots have no echo-cancelling hardware, so a robot never sends its mic
-# while its speaker plays. Each spoken stretch is relayed as a normal speak_start/audio/speak_end with
+# Two robots that cancel their own echo (firmware 0.3.0, hello "duplex") both talk at once: frames are passed on
+# as they come. All other calls, and calls with three or more people: one side at a time, a robot never sends its
+# mic while its speaker plays. Each spoken stretch is relayed as a normal speak_start/audio/speak_end with
 # follow_up, which opens the other robot's mic again afterwards; older firmware can therefore call too.
 # Audio is passed on live: never stored, transcribed or sent to the AI.
 CALLS: dict[str, dict] = {}
@@ -1040,6 +1164,7 @@ CALL_MAX_MEMBERS = 8
 CALL_RMS = float(os.environ.get("HARIKSON_CALL_RMS", "150"))  # louder than this = talking; tune on real robots
 CALL_HANG = 0.5           # silence that gives the turn to talk to the others
 CALL_HOG = 30             # after this long without a pause (noisy room) the others get a chance
+DUPLEX = os.environ.get("HARIKSON_DUPLEX", "1") != "0"  # 0 = one side at a time for every call (if robots echo)
 CALL_TONE = (6000 * np.sin(2 * np.pi * 440 * np.arange(RATE // 4) / RATE) * np.hanning(RATE // 4)).astype("<i2").tobytes()
 CALL_NO = re.compile(r"\b(no|not|dont|decline|reject|busy|later|ignore|nahi|nahin|mat|cut|kaat)\b|नहीं|मत|काट")
 CALL_YES = re.compile(r"\b(answer|accept|yes|pick up|haan|uthao|utha lo)\b|हाँ|हां|उठा")
@@ -1128,7 +1253,7 @@ def call_put(m: dict, item: bytes | None) -> None:
     m["q"].put_nowait(item)
 
 
-async def call_pump(m: dict) -> None:
+async def call_pump(call: dict, m: dict) -> None:
     """Sends the others' speech to one robot. Own task, so one slow robot cannot hold up the rest."""
     out = None  # turn this robot is playing
     while True:
@@ -1143,6 +1268,9 @@ async def call_pump(m: dict) -> None:
                 if out is not None and out == state["turn"]:
                     await entry["ws"].send_text(json.dumps({"type": "speak_end", "turn": out, "follow_up": True}))
                 out = None
+                continue
+            if call["duplex"]:
+                await entry["ws"].send_bytes(frame)
                 continue
             if out is None or out != state["turn"]:
                 out = state["turn"] = state["turn"] or 1
@@ -1164,6 +1292,11 @@ def call_audio(call: dict, m: dict, frame: bytes, loud: bool) -> None:
     """One 20 ms frame from a robot: passed on if nobody else is talking."""
     now, did = time.monotonic(), m["did"]
     if m["muted"] or m["busy"]:
+        return
+    if call["duplex"]:
+        for o in call["members"].values():
+            if o is not m and o["state"] == "in":
+                call_put(o, frame)
         return
     if call["floor"] == did:
         if loud:
@@ -1221,12 +1354,12 @@ async def start_call(ten: dict, did: str, to: str) -> tuple[bool, str]:
     call = {"id": secrets.token_urlsafe(8), "tenant": tid, "did": did, "to": name, "group": group, "state": "ringing",
             "from_name": ten.get("owner_name") or "Someone", "from_robot": names.get(did) or "another robot", "at": time.time(), "answered_at": 0, "members": {},
             "tenants": {t["to_tenant"] for t in targets}, "missed": set(), "declined": set(),
-            "floor": "", "floor_at": 0.0, "voice_at": 0.0,
+            "floor": "", "floor_at": 0.0, "voice_at": 0.0, "duplex": False,
             "take_message": not group and (targets[0]["to_tenant"] == tid or who[targets[0]["to_tenant"]].get("call_mode") == "receptionist")}
 
     def add(d: str, tenant: str, label: str, st: str) -> None:
         call["members"][d] = {"did": d, "tenant": tenant, "name": label, "state": st, "in_at": 0, "gone_at": 0, "busy": False,
-                              "muted": False, "q": asyncio.Queue(maxsize=100), "pre": deque(maxlen=12), "loud": 0, "wait_until": 0.0, "pump": None}
+                              "muted": False, "q": asyncio.Queue(maxsize=100), "pre": deque(maxlen=12), "loud": 0, "wait_until": 0.0, "pump": None, "rx": 0.0}
 
     add(did, tid, call["from_name"], "in")
     people = 0
@@ -1246,7 +1379,7 @@ async def start_call(ten: dict, did: str, to: str) -> tuple[bool, str]:
     CALLS[call["id"]] = call
     for d, m in call["members"].items():
         IN_CALL[d] = call["id"]
-        m["pump"] = asyncio.create_task(call_pump(m))
+        m["pump"] = asyncio.create_task(call_pump(call, m))
         if m["state"] == "ringing":
             asyncio.create_task(call_send(d, {"type": "call", "state": "ringing"}))
     asyncio.create_task(call_send(did, {"type": "call", "state": "ringing"}))
@@ -1267,7 +1400,7 @@ def call_missed(call: dict, tenant_id: str) -> None:
     if tenant_id == call["tenant"] or tenant_id in call["missed"] | call["declined"]:
         return
     call["missed"].add(tenant_id)
-    asyncio.create_task(asyncio.to_thread(push_to, tenant_id, f"Missed call from {call['from_name']}", "Say Eleven, call back.",
+    asyncio.create_task(asyncio.to_thread(push_to, tenant_id, f"Missed call from {call['from_name']}", "Say Harikson, call back.",
                                           "/?tab=circle", False, f"call-{call['id']}"))
 
 
@@ -1299,6 +1432,14 @@ async def call_watch(call: dict) -> None:
         for m in list(call["members"].values()):
             if m["state"] == "gone" and now - m["gone_at"] > CALL_GRACE:
                 call_leave(call, m)
+        for m in call["members"].values():  # an open mic always sends; a silent one was left closed by a lost message
+            say = ACTIVE_DEVICES.get(m["did"], {"state": {}})["state"].get("say")
+            if call["state"] != "active" or call["duplex"] or call["floor"] or m["state"] != "in" or m["muted"] or m["busy"] or (say and say.locked()):
+                m["rx"] = time.monotonic()
+            elif time.monotonic() - m["rx"] > 4:
+                m["rx"] = time.monotonic()
+                log.warning("call %s: reopening the mic of %s", cid, m["did"])
+                say_soon(m["did"], cid=cid)
         if call["floor"] and time.monotonic() - call["voice_at"] > CALL_HANG * 2:
             floor_release(call)  # the speaker's link stopped
         if call["answered_at"] and now - call["answered_at"] > CALL_MAX_SECONDS:
@@ -1383,14 +1524,15 @@ def call_join(call: dict, m: dict) -> None:
         if o["tenant"] == m["tenant"] and o["state"] == "ringing":
             call_out(call, o, "Answered on another robot.")
     if call["state"] == "ringing":
-        call.update(state="active", answered_at=time.time())
-        asyncio.create_task(call_send(call["did"], {"type": "call", "state": "active"}))
+        call.update(state="active", answered_at=time.time(), duplex=not call["group"] and all(
+            ACTIVE_DEVICES.get(d, {"state": {}})["state"].get("duplex") for d in (call["did"], m["did"])))
+        asyncio.create_task(call_send(call["did"], {"type": "call", "state": "active", "duplex": call["duplex"]}))
         call["members"][call["did"]]["busy"] = False
-    asyncio.create_task(call_send(m["did"], {"type": "call", "state": "active"}))
+    asyncio.create_task(call_send(m["did"], {"type": "call", "state": "active", "duplex": call["duplex"]}))
     for o in call["members"].values():
         if o["state"] == "in" and o is not m:
             say_soon(o["did"], f"{m['name']} joined the call." if call["group"] else f"Connected to {m['name']}.", cid=call["id"])
-    say_soon(m["did"], "Connected. To hang up, say Eleven, and then end call.", cid=call["id"])
+    say_soon(m["did"], "Connected. To hang up, say Harikson, and then end call.", cid=call["id"])
 
 
 def call_dropped(did: str) -> None:
@@ -1408,7 +1550,7 @@ def call_resumed(did: str) -> None:
     call, m = call_of(did)
     if m and m["state"] == "gone":
         m.update(state="in", busy=False)
-        asyncio.create_task(call_send(did, {"type": "call", "state": call["state"]}))
+        asyncio.create_task(call_send(did, {"type": "call", "state": call["state"], "duplex": call["duplex"]}))
         if call["state"] == "active":
             for o in call["members"].values():
                 if o["state"] == "in":
@@ -1423,7 +1565,7 @@ async def call_again(ten: dict, did: str) -> tuple[bool, str]:
                 and not any(o["tenant"] == m["tenant"] and o["state"] in ("in", "gone") for o in call["members"].values()):
             IN_CALL[did] = call["id"]
             m.update(q=asyncio.Queue(maxsize=100))
-            m["pump"] = asyncio.create_task(call_pump(m))
+            m["pump"] = asyncio.create_task(call_pump(call, m))
             call_join(call, m)
             return True, "Joining the call again."
     last = db.call_history(ten["tenant_id"], 1)
@@ -1454,7 +1596,7 @@ async def call_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str, state: di
             elif call["state"] == "active" and CALL_UNMUTE.search(said):
                 m["muted"], say = False, "You are unmuted."
             elif call["state"] == "active" and CALL_MUTE.search(said):
-                m["muted"], say = True, "You are muted. To talk again, say Eleven, and then unmute."
+                m["muted"], say = True, "You are muted. To talk again, say Harikson, and then unmute."
             elif short and CALL_END.search(said):
                 say, follow = "Call ended.", False
                 call_leave(call, m)
@@ -1657,7 +1799,7 @@ class AuthBody(BaseModel):
 class PairBody(BaseModel):
     device_id: str
     pair_code: str  # 6 digits the robot speaks when it is not paired
-    name: str = "Eleven Robot"
+    name: str = "Harikson Robot"
 
 
 class RegisterBody(BaseModel):
@@ -2850,7 +2992,7 @@ def robot_firmware(version: str, x_device_id: str = Header(""), authorization: s
 @app.post("/api/devices/pair")
 async def api_pair_device(body: PairBody, ten: dict = Depends(get_current_tenant)):
     did = body.device_id.strip()
-    dev = db.pair_device(ten["tenant_id"], did, body.name.strip() or "Eleven Robot", body.pair_code)
+    dev = db.pair_device(ten["tenant_id"], did, body.name.strip() or "Harikson Robot", body.pair_code)
     if not dev:
         log.warning("pairing refused: %s by account %s", did, ten["tenant_id"])
         raise HTTPException(status_code=400, detail="Wrong or expired pairing code - ask the robot for a new one")
@@ -3411,15 +3553,21 @@ async def device_ws(ws: WebSocket):
     audio = bytearray()
     reply_task = None
     pending_id = None
+    codec = None  # Opus, once agreed
     try:
         while True:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
                 break
             if msg.get("bytes") is not None:
+                if codec:
+                    msg["bytes"] = codec.decode(msg["bytes"])
+                    if not msg["bytes"]:
+                        continue
                 # Audio only after login, only during a turn, and capped per turn
                 call, me = call_of(state["device_id"])
                 if call:
+                    me["rx"] = time.monotonic()
                     pcm = np.frombuffer(msg["bytes"][:len(msg["bytes"]) & ~1], "<i2").astype(np.float32)
                     loud = len(pcm) > 0 and float(np.sqrt(np.mean(pcm * pcm))) > CALL_RMS
                     if loud:
@@ -3465,12 +3613,17 @@ async def device_ws(ws: WebSocket):
                 state["device_id"] = did
                 state["tenant_id"] = dev["tenant_id"]
                 state["volume"] = dev["volume"]
+                state["duplex"] = bool(m.get("duplex")) and DUPLEX
+                use_opus = m.get("audio") == "opus" and opus.available()
                 ACTIVE_DEVICES[did] = {"ws": ws, "state": state}
                 log.info("robot online: %s (account %s)", did, dev["tenant_id"])
                 db.update_device_telemetry(did, online=True, fw=str(m.get("fw") or "0.1.0"))
                 ten = db.get_tenant_by_id(dev["tenant_id"]) or {"owner_name": "Prabhu"}
                 await ws.send_text(json.dumps({"type": "welcome", "owner": ten["owner_name"], "volume": dev["volume"],
-                                               "muted": bool(dev.get("muted"))}))
+                                               "muted": bool(dev.get("muted")),
+                                               "audio": "opus" if use_opus else "pcm16"}))
+                if use_opus and not codec:
+                    codec = opus.attach(ws)
                 await push_alarms(did)
                 call_resumed(did)
                 if db.messages_to_announce(did):

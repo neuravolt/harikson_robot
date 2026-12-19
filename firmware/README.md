@@ -86,7 +86,7 @@ the robot speaks. The sticker holds no secret.
 
 ## Open items
 - Test OTA + rollback on the real robot (release a build that cannot log in; it must roll back)
-- Opus audio, wake-word accuracy test, echo test in a real call (TESTING.md section 16)
+- Wake-word accuracy, echo and Opus on the real robot (TESTING.md sections 16 and 17)
 - Test the Wi-Fi setup page on the robot (Android and iPhone; robot needs 2.4 GHz Wi-Fi)
 
 ## Mic mute and offline reply
@@ -98,13 +98,23 @@ the robot speaks. The sticker holds no secret.
 - No internet: after the wake word the robot says "Sorry, I am offline right now. Please check
   the Wi-Fi." from a clip stored in flash (`offline_clip.h`, about 140 KB).
 
-## Calls (0.2.0)
+## Calls (0.3.0)
 
-- One side talks at a time: the board has no echo-cancelling hardware, so the mic is not sent while the
-  speaker plays. The server decides whose turn it is (`server.py`, "Robot calls").
-- Server sends `{"type":"call","state":"ringing"|"active"|"ended"}`. While active the mic stays open between
-  sentences and "Eleven" still works for "end call", "mute" and "unmute".
+- Two robots: both sides talk at once (`ST_CALL`). Echo is removed in software (`esp_aec`, full-duplex mode);
+  `hello` says `"duplex": true` and the server decides. Run Serial `e` once per robot to set the echo delay.
+  The mouth does not move in this mode: the motor would be heard through the open mic.
+- Three or more people, or an older robot in the call: one side at a time.
+- Server sends `{"type":"call","state":"ringing"|"active"|"ended","duplex":bool}`. "Harikson" works during a call
+  for "end call", "mute" and "unmute".
 - Short BOOT press: answers when it rings, hangs up in a call (sends `{"type":"call_button"}`).
-- Muted mic: silence is sent, never sound.
-- Firmware 0.1.0 can call too, but its mic closes for a moment at every pause and BOOT only mutes.
-- Compiled size: 3.27 MB local, 3.36 MB with `USE_TLS 1` (53% of the 6 MB slot).
+- Muted mic: no sound leaves the robot.
+
+## Wake word
+
+"Harikson" and "Hello Harikson", with several pronunciations, because it is not an English dictionary word.
+"Eleven" also works until Harikson has been tested. Serial `W<spelling>` adds your own (`W` alone removes it).
+
+## Opus
+
+About 30 kbit/s instead of 256. Off by default: install an Opus library (`opus.h`) in the Arduino IDE, then set
+`#define USE_OPUS 1`. With 0 the robot sends raw PCM as before. Used only after the server's `welcome` says `"audio":"opus"`.

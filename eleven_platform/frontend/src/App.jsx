@@ -85,7 +85,7 @@ export default function App() {
 
   const [devices, setDevices] = useState([])
   const [pairId, setPairId] = useState(() => new URLSearchParams(location.search).get('pair') || '')
-  const [pairName, setPairName] = useState('Eleven Robot')
+  const [pairName, setPairName] = useState('Harikson Robot')
   const [pairCode, setPairCode] = useState('')
   const [sayText, setSayText] = useState('')
 

@@ -21,15 +21,17 @@
     - Unknown type / fields ignore
 
   Abhi NAHI hai (agle phase):
-    - Opus codec  (abhi raw PCM 16-bit 16 kHz mono, 640 bytes = 20 ms per binary
-  frame)
-    - Echo cancel / beamforming, RTC alarms
+    - Beamforming, RTC alarms
+  (Opus: USE_OPUS 1 = ~30 kbit/s, USE_OPUS 0 = raw PCM 256 kbit/s.
+   Server "welcome" mein haan bole tabhi chalta hai.)
+  (Do-tarfa call: ST_CALL, echo cancel software mein. Serial "e" = echo test +
+   delay apne aap set)
   (Alarms: server list NVS mein, offline ho to robot khud beep; BOOT press = band)
   (OTA: server "ota" -> download, SHA-256 check, 5 min mein confirm warna rollback)
   (/v1/register + NVS token ab hai: Serial "F<factory secret>")
   (Wi-Fi: NVS, setup page "Harikson-XXXX"; BOOT 3 s = Wi-Fi badlo)
-  (Call: robot-se-robot baat. Ek waqt ek taraf (speaker chalte waqt mic band).
-   BOOT chhota press = uthao / kaato, "Eleven" + "end call"/"mute" bhi chalta hai)
+  (Call: robot-se-robot baat. 2 robot = dono saath bol sakte hain, 3+ = ek waqt ek.
+   BOOT chhota press = uthao / kaato, "Harikson" + "end call"/"mute" bhi chalta hai)
   (Mic mute: BOOT chhota press / app / "mic band karo"; offline = flash clip bolta hai)
 
   Libraries (Arduino Library Manager se install karo):
@@ -56,6 +58,11 @@
 // USE_TLS must be defined before the includes below.
 // Local test: 0 (ws://). Cloud: 1 (wss://harikson.neuravolt.in, ISRG root).
 #define USE_TLS 0
+// 1 = Opus (~30 kbit/s, 256 ki jagah). Pehle Opus library install karo (README).
+// Arduino library ko sirf seedhe #include se dhoondhta hai, isliye switch hai.
+#ifndef USE_OPUS
+#define USE_OPUS 0
+#endif
 
 #include "driver/i2s_std.h"
 #include "esp32-hal-sr.h"
@@ -70,6 +77,10 @@
 #include "model_path.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#if USE_OPUS
+#include <opus.h>
+#endif
+#include "esp_aec.h"
 #include <Preferences.h>
 #include <Update.h>
 #include "esp_ota_ops.h"
@@ -151,7 +162,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // apna token milta hai aur NVS mein save hota hai. Factory secret nahi hai to
 // dev robot ki tarah "test-token" use hota hai (server ELEVEN_ALLOW_TEST_TOKEN=1).
 #define DEVICE_TOKEN "test-token"
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.3.0"
 #define DEVICE_LANG "hi"
 
 // ===================== Pins =====================
@@ -189,15 +200,16 @@ const float HPF_A = 0.92f;      // ~200 Hz se neeche ka bass kaato
 #define VAD_FACTOR 3.0f    // noise floor ka kitna guna = bolna
 #define SILENCE_MS 600     // itna chup = speech_end
 #define WAKE_NO_SPEECH_MS                                                      \
-  6500 // "Eleven" ke baad 6.5s chup = silently sleep (Alexa style)
+  6500 // wake word ke baad 6.5s chup = silently sleep (Alexa style)
 #define FOLLOWUP_NO_SPEECH_MS 15000 // 15s tak koi na bole tabhi IDLE jao
 #define MAX_LISTEN_MS 25000         // follow-up wait + sawal ke liye headroom
 #define REPLY_WAIT_MS 20000         // speech_end ke baad jawab ka intezaar
 
 // ===================== State =====================
-enum State { ST_IDLE, ST_LISTENING, ST_WAIT_REPLY, ST_SPEAKING };
+// ST_CALL = do-tarfa call: mic aur speaker saath-saath (echo cancel ke saath)
+enum State { ST_IDLE, ST_LISTENING, ST_WAIT_REPLY, ST_SPEAKING, ST_CALL };
 static const char *STATE_NAME[] = {"IDLE", "LISTENING", "WAIT_REPLY",
-                                   "SPEAKING"};
+                                   "SPEAKING", "CALL"};
 volatile State g_state = ST_IDLE;
 
 struct Frame {
@@ -519,7 +531,7 @@ StreamBufferHandle_t spkBuf = nullptr;
 StaticStreamBuffer_t spkBufStruct;
 uint8_t *spkStorage = nullptr;
 
-// Wake word: direct AFE ("MR" + AEC) + MultiNet7 ("Eleven" / "Hello Eleven")
+// Wake word: direct AFE ("MR" + AEC) + MultiNet7 ("Harikson")
 const esp_afe_sr_iface_t *g_afe = nullptr;
 esp_afe_sr_data_t *g_afeData = nullptr;
 const esp_mn_iface_t *g_mn = nullptr;
@@ -544,7 +556,13 @@ bool g_micMuted = false; // privacy: wake word ignore (BOOT chhota press / app /
 String g_owner = "";
 bool g_callLive = false;        // ghanti ya baat chal rahi hai (BOOT = uthao/kaato)
 volatile bool g_inCall = false; // baat chal rahi hai: mic khula, server audio aage bhejta hai
-bool g_cmdTurn = false;         // ye turn "Eleven" se shuru hua (robot se baat, call se nahi)
+volatile bool g_duplex = false; // is call mein dono saath bol sakte hain
+bool g_dxOk = false;            // echo canceller ban gaya
+volatile bool g_dxTest = false; // echo test chal raha hai (kuch server ko nahi jaata)
+volatile int g_refDelay = 0;    // ms: speaker ki awaaz mic tak kitni der se (NVS "refdly", Serial "e")
+volatile double g_dxIn = 0, g_dxOut = 0; // echo test: pehle / baad ki energy
+bool g_opus = false;            // server ne Opus maan liya
+bool g_cmdTurn = false;         // ye turn wake word se shuru hua (robot se baat, call se nahi)
 
 // Login credentials (NVS namespace "harikson")
 Preferences prefs;
@@ -625,11 +643,11 @@ void setState(State s) {
     if (s == ST_IDLE) {
       if (!g_followupAt)
         scheduleSrRearm(250);
-    } else if (s == ST_SPEAKING) {
+    } else if (s == ST_SPEAKING || s == ST_CALL) {
       g_srRearmAt = 0;
       if (g_srReady) {
         g_srCleanReq = true;
-        g_srActive = true; // Allow "Eleven" / "Hello Eleven" barge-in via AEC
+        g_srActive = true; // Allow wake-word barge-in via AEC
       }
     } else {
       g_srRearmAt = 0;
@@ -793,6 +811,8 @@ void printHelp() {
                  "(0 = gate off)");
   Serial.println("           1 = sirf Mic1   2 = sirf Mic2   3 = dono mic   m "
                  "= mic meter on/off   t = motor test");
+  Serial.println("           e = call echo test (22 s, shaant kamra)   "
+                 "W<spelling> = extra wake word, jaise Wharik son");
   Serial.println("           F<secret> = factory secret save karo (register "
                  "ke liye)   BOOT 8 s = factory reset");
   Serial.println("           BOOT chhota press = mic mute/unmute (alarm baj raha ho "
@@ -902,12 +922,12 @@ void motorTask(void *) {
   }
 }
 
-// ===================== ESP_SR Wake Word ("Eleven" / "Hello Eleven")
+// ===================== ESP_SR Wake Word ("Harikson" / "Hello Harikson")
 // =====================
 extern "C" char *flite_g2p(const char *text, int is_en);
 
 static void addWakePhrase(int id, const char *phrase) {
-  char *ph = flite_g2p(phrase, 1);
+  char *ph = *phrase ? flite_g2p(phrase, 1) : nullptr;
   if (ph) {
     Serial.printf("[SR] cmd=%d '%s' -> phonemes='%s'\n", id, phrase, ph);
     esp_mn_commands_phoneme_add(id, phrase, ph);
@@ -953,8 +973,14 @@ bool initSr() {
   esp_mn_commands_alloc(g_mn, g_mnData);
   // MultiNet7 FST compiler indexes arrays by (command_id - 1), so IDs must be
   // >= 1
-  addWakePhrase(1, "eleven");
-  addWakePhrase(2, "hello eleven");
+  // "Harikson" English dictionary ka shabd nahi hai, isliye kai ucchaaran.
+  // Robot pe theek na sune to Serial "W<spelling>" se apna ucchaaran jodo.
+  addWakePhrase(1, "harikson");
+  addWakePhrase(2, "hello harikson");
+  addWakePhrase(3, "harry kson");
+  addWakePhrase(4, "hurry kson");
+  addWakePhrase(5, "eleven"); // purana shabd, jab tak Harikson robot pe test na ho
+  addWakePhrase(6, prefs.getString("wakeword", "").c_str());
   esp_mn_error_t *err = esp_mn_commands_update();
   if (err) {
     Serial.printf("[ERR] MN command update err=%d\n", err->num);
@@ -971,8 +997,8 @@ bool initSr() {
                   g_afeChunk, g_afeChans, fetchChunk, mnChunk);
     return false;
   }
-  Serial.printf("[SR] Ready (chunk=%d, chans=%d AEC, model=%s) - \"Eleven\" ya "
-                "\"Hello Eleven\" bolo!\n",
+  Serial.printf("[SR] Ready (chunk=%d, chans=%d AEC, model=%s) - \"Harikson\" ya "
+                "\"Hello Harikson\" bolo!\n",
                 g_afeChunk, g_afeChans, mnName);
   return true;
 }
@@ -1007,6 +1033,84 @@ void srDetectTask(void *) {
   }
 }
 
+// ===================== Do-tarfa call: echo cancel =====================
+// micTask -> dxQ (mic + speaker ka ref) -> dxTask: AEC -> chup ho to kuch nahi -> micQ
+struct DxBlock {
+  int16_t mic[FRAME_SAMPLES], ref[FRAME_SAMPLES];
+};
+QueueHandle_t dxQ = nullptr;
+aec_handle_t *g_aec = nullptr;
+int g_aecN = 0;
+int16_t *g_aecMic = nullptr, *g_aecRef = nullptr, *g_aecOut = nullptr;
+#define REF_DELAY_MAX 4096 // samples (256 ms), 2 ki power
+
+bool initDuplex() {
+  aec_config_t c = {};
+  c.mic_num = c.ref_num = c.out_num = 1;
+  c.filter_length = 4;
+  c.sample_rate = RATE;
+  c.caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+  c.mode = AEC_MODE_FD_LOW_COST;
+  c.nlp_level = AEC_NLP_LEVEL_AGGR;
+  g_aec = aec_create_from_config(&c);
+  if (!g_aec)
+    return false;
+  g_aecN = aec_get_chunksize(g_aec);
+  size_t b = g_aecN * sizeof(int16_t);
+  uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  g_aecMic = (int16_t *)heap_caps_aligned_alloc(16, b, caps);
+  g_aecRef = (int16_t *)heap_caps_aligned_alloc(16, b, caps);
+  g_aecOut = (int16_t *)heap_caps_aligned_alloc(16, b, caps);
+  dxQ = xQueueCreate(5, sizeof(DxBlock));
+  return g_aecN > 0 && g_aecMic && g_aecRef && g_aecOut && dxQ;
+}
+
+void dxTask(void *) {
+  static DxBlock b;
+  static Frame fr, prev;
+  int in = 0, out = 0;
+  float floorRms = 100;
+  int hang = 0;
+  for (;;) {
+    xQueueReceive(dxQ, &b, portMAX_DELAY);
+    for (int i = 0; i < FRAME_SAMPLES; i++) {
+      g_aecMic[in] = b.mic[i];
+      g_aecRef[in] = b.ref[i];
+      if (++in < g_aecN)
+        continue;
+      in = 0;
+      aec_process(g_aec, g_aecMic, g_aecRef, g_aecOut);
+      for (int k = 0; k < g_aecN; k++) {
+        if (g_dxTest) {
+          g_dxIn += (double)g_aecMic[k] * g_aecMic[k];
+          g_dxOut += (double)g_aecOut[k] * g_aecOut[k];
+        }
+        fr.s[out] = g_aecOut[k];
+        if (++out < FRAME_SAMPLES)
+          continue;
+        out = 0;
+        float sq = 0;
+        for (int j = 0; j < FRAME_SAMPLES; j++)
+          sq += (float)fr.s[j] * fr.s[j];
+        fr.rms = sqrtf(sq / FRAME_SAMPLES);
+        // Shor ka level: turant neeche, dheere upar. Usse 2.5 guna = koi bol raha hai
+        floorRms = fr.rms < floorRms ? max(fr.rms, 10.0f) : floorRms * 1.002f;
+        bool wasOpen = hang > 0;
+        if (fr.rms > max(floorRms * 2.5f, 60.0f * (g_gain / 0.2f)))
+          hang = 20; // 400 ms
+        else if (hang)
+          hang--;
+        if (hang && g_state == ST_CALL && !g_dxTest && !g_micMuted) {
+          if (!wasOpen)
+            xQueueSend(micQ, &prev, 0); // pehle shabd ki shuruaat
+          xQueueSend(micQ, &fr, 0);
+        }
+        prev = fr;
+      }
+    }
+  }
+}
+
 // ===================== Mic task =====================
 // Har 20 ms ek Frame (PCM16 mono) banata hai aur queue + AFE ("MR") mein daalta
 // hai
@@ -1017,6 +1121,9 @@ void micTask(void *) {
   static Frame fr;
   static RefFrame rf = {{0}, 0};
   static int rfPos = 0;
+  static DxBlock dx;
+  static int16_t refLine[REF_DELAY_MAX]; // speaker ref, g_refDelay ms der se
+  static uint32_t refAt = 0;
   float hp1 = 0, hp2 = 0, px1 = 0, px2 = 0; // high-pass state (v3)
   float env = 0, gateGain = 0;              // gate state (v3)
 
@@ -1038,14 +1145,17 @@ void micTask(void *) {
     int mode = g_micMode;
     float gain = g_gain;
     float gate = g_gate;
-    bool feedSr = (g_state == ST_IDLE || g_state == ST_SPEAKING || g_inCall);
+    bool call = g_state == ST_CALL;
+    bool playing = call || g_state == ST_SPEAKING;
+    bool feedSr = (g_state == ST_IDLE || playing || g_inCall);
+    int delaySamples = constrain(g_refDelay * (RATE / 1000), 0, REF_DELAY_MAX - 1);
 
-    if (g_state == ST_SPEAKING && rfPos >= rf.n) {
+    if (playing && rfPos >= rf.n) {
       if (xQueueReceive(refQ, &rf, 0) != pdTRUE) {
         rf.n = 0;
       }
       rfPos = 0;
-    } else if (g_state != ST_SPEAKING) {
+    } else if (!playing) {
       rf.n = 0;
       rfPos = 0;
     }
@@ -1071,15 +1181,19 @@ void micTask(void *) {
       else
         v = (hp1 + hp2) * 0.5f;
 
+      int16_t ref0 = (playing && rfPos < rf.n) ? rf.s[rfPos++] : 0;
+      refLine[refAt & (REF_DELAY_MAX - 1)] = ref0;
+      dx.mic[i] = (int16_t)(32767.0f * tanhf((v * gain) / 32767.0f));
+      dx.ref[i] = refLine[(refAt - delaySamples) & (REF_DELAY_MAX - 1)];
+      refAt++;
+
       // ESP_SR ko interleaved [Mic, SpeakerRef] do (AEC barge-in ke liye)
       if (afeIn) {
         int16_t srS = 0;
         int16_t refS = 0;
         if (feedSr) {
           srS = (int16_t)(32767.0f * tanhf((v * gain) / 32767.0f));
-          if (g_state == ST_SPEAKING && rfPos < rf.n) {
-            refS = rf.s[rfPos++];
-          }
+          refS = ref0;
         }
         afeIn[afePos * g_afeChans + 0] = srS;
         afeIn[afePos * g_afeChans + 1] = refS;
@@ -1113,6 +1227,11 @@ void micTask(void *) {
     g_statEnv = env;
     g_statGateOpen = (gateGain > 0.5f);
 
+    if (call) {
+      if (n == FRAME_SAMPLES)
+        xQueueSend(dxQ, &dx, 0); // echo hata ke dxTask micQ mein dega
+      continue;
+    }
     xQueueSend(micQ, &fr, 0); // queue full ho to frame drop
   }
 }
@@ -1122,6 +1241,7 @@ void micTask(void *) {
 void spkTask(void *) {
   static int16_t mono[FRAME_SAMPLES];
   static int16_t stereo[FRAME_SAMPLES * 2];
+  bool dxPlaying = false;
 
   for (;;) {
     if (g_flushReq) {
@@ -1137,6 +1257,27 @@ void spkTask(void *) {
     if (g_chimeReq && !g_playActive) {
       playWakeChime();
       g_chimeReq = false;
+    }
+    if (g_state == ST_CALL && !g_playActive) {
+      // Lagataar bajao (khaali ho to silence): tabhi mic aur ref ka taal bana rehta hai.
+      // Muh nahi hilta - motor ki awaaz khule mic mein jaati.
+      size_t have = xStreamBufferBytesAvailable(spkBuf);
+      if (have > FRAME_BYTES * 20) // 400 ms peeche reh gaye: thoda chhodo
+        xStreamBufferReceive(spkBuf, mono, FRAME_BYTES, 0);
+      if (!dxPlaying)
+        dxPlaying = have >= FRAME_BYTES * 4;
+      size_t n = dxPlaying ? xStreamBufferReceive(spkBuf, mono, FRAME_BYTES, 0) : 0;
+      dxPlaying = n > 0;
+      memset((uint8_t *)mono + n, 0, FRAME_BYTES - n);
+      static RefFrame cf;
+      cf.n = FRAME_SAMPLES;
+      float cv = g_volume / 100.0f;
+      for (int i = 0; i < FRAME_SAMPLES; i++)
+        cf.s[i] = stereo[2 * i] = stereo[2 * i + 1] = (int16_t)(mono[i] * cv);
+      xQueueSend(refQ, &cf, 0);
+      size_t wr = 0;
+      i2s_channel_write(txCh, stereo, FRAME_BYTES * 2, &wr, pdMS_TO_TICKS(100));
+      continue;
     }
     if (!g_playActive) {
       vTaskDelay(pdMS_TO_TICKS(10));
@@ -1191,8 +1332,101 @@ void stopPlayback() {
   g_flushReq = true;
 }
 
+// ===================== Opus =====================
+#if USE_OPUS
+OpusEncoder *g_enc = nullptr;
+OpusDecoder *g_dec = nullptr;
+#endif
+
+// Server ne "opus" maana: encoder/decoder naya shuru. false = raw PCM hi chalega
+bool opusStart() {
+#if USE_OPUS
+  if (!g_enc)
+    g_enc = (OpusEncoder *)heap_caps_malloc(opus_encoder_get_size(1), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!g_dec)
+    g_dec = (OpusDecoder *)heap_caps_malloc(opus_decoder_get_size(1), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!g_enc || !g_dec || opus_encoder_init(g_enc, RATE, 1, OPUS_APPLICATION_VOIP) != OPUS_OK ||
+      opus_decoder_init(g_dec, RATE, 1) != OPUS_OK)
+    return false;
+  opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(24000));
+  opus_encoder_ctl(g_enc, OPUS_SET_COMPLEXITY(1)); // CPU kam; awaaz ke liye kaafi
+  return true;
+#else
+  return false;
+#endif
+}
+
+void sendAudio(const int16_t *pcm) {
+#if USE_OPUS
+  if (g_opus) {
+    static uint8_t pkt[400];
+    int n = opus_encode(g_enc, pcm, FRAME_SAMPLES, pkt, sizeof(pkt));
+    if (n > 0)
+      ws.sendBIN(pkt, n);
+    return;
+  }
+#endif
+  ws.sendBIN((const uint8_t *)pcm, FRAME_BYTES);
+}
+
 // ===================== Conversation =====================
-// Call mein mic khula rehta hai, tab bhi "Eleven" suno (end call / mute ke liye)
+// Do-tarfa call mein jab bhi robot khaali ho, yahan aa jao
+void enterCall() {
+  g_followupAt = 0;
+  g_followUpPending = false;
+  stopPlayback();
+  uint32_t t0 = millis();
+  while (g_flushReq && millis() - t0 < 60)
+    delay(1);
+  xQueueReset(micQ);
+  setState(ST_CALL);
+}
+
+// Serial "e": robot apni awaaz bajata hai aur alag-alag delay pe dekhta hai ki
+// echo kitna ghata. Sabse achha delay NVS mein. ~22 s, kamra shaant rakho.
+void echoTest() {
+  if (!g_dxOk || g_state != ST_IDLE || g_callLive) {
+    Serial.println("[ECHO] Abhi nahi (robot khaali nahi ya echo canceller nahi bana)");
+    return;
+  }
+  int best = g_refDelay;
+  float bestDb = -99;
+  g_dxTest = true;
+  enterCall();
+  size_t pos = 0;
+  for (int d = 0; d <= 160; d += 16) {
+    g_refDelay = d;
+    bool counting = false;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 2000) {
+      while (xStreamBufferBytesAvailable(spkBuf) < FRAME_BYTES * 10) {
+        size_t n = min((size_t)FRAME_SAMPLES, (size_t)(OFFLINE_CLIP_LEN - pos));
+        xStreamBufferSend(spkBuf, OFFLINE_CLIP + pos, n * 2, 0);
+        pos = (pos + n) % OFFLINE_CLIP_LEN;
+      }
+      if (!counting && millis() - t0 > 1000) { // pehla 1 s filter seekhta hai
+        g_dxIn = g_dxOut = 0;
+        counting = true;
+      }
+      delay(10);
+    }
+    float db = 10.0f * log10f((float)((g_dxIn + 1) / (g_dxOut + 1)));
+    Serial.printf("[ECHO] delay %3d ms: echo %.1f dB kam\n", d, db);
+    if (db > bestDb) {
+      bestDb = db;
+      best = d;
+    }
+  }
+  g_refDelay = best;
+  prefs.putInt("refdly", best);
+  stopPlayback();
+  setState(ST_IDLE);
+  g_dxTest = false;
+  Serial.printf("[ECHO] Save: %d ms, %.1f dB. %s\n", best, bestDb,
+                bestDb >= 15 ? "Achha hai" : "Kam hai: volume ghatao ya server pe HARIKSON_DUPLEX=0");
+}
+
+// Call mein mic khula rehta hai, tab bhi wake word suno (end call / mute ke liye)
 void callWakeWord() {
   if (g_inCall && g_srReady && g_state == ST_LISTENING && !g_cmdTurn) {
     g_srCleanReq = true;
@@ -1227,6 +1461,9 @@ void startTurn(bool isFollowup = false) {
     while (g_flushReq && millis() - tf < 60)
       delay(1);
   }
+
+  if (g_state == ST_CALL)
+    stopPlayback(); // "Harikson" call ke beech: doosri taraf ki awaaz roko
 
   g_followUpPending = false;
   g_followupAt = 0;
@@ -1281,6 +1518,10 @@ void endListening(const char *why) {
 void processMic() {
   static Frame fr;
   while (xQueueReceive(micQ, &fr, 0) == pdTRUE) {
+    if (g_state == ST_CALL) {
+      sendAudio(fr.s);
+      continue;
+    }
     if (g_state != ST_LISTENING) {
       // Chup waqt noise floor seekho
       if (g_state == ST_IDLE && fr.rms < noiseFloor * VAD_FACTOR)
@@ -1292,7 +1533,7 @@ void processMic() {
       memset(fr.s, 0, sizeof(fr.s));
       fr.rms = 0;
     }
-    ws.sendBIN((uint8_t *)fr.s, FRAME_BYTES);
+    sendAudio(fr.s);
     if (g_inCall && !g_cmdTurn)
       continue; // call: chup hone par bhi mic khula, server turn sambhalta hai
 
@@ -1338,6 +1579,13 @@ void handleText(uint8_t *payload, size_t len) {
     const char *st = doc["state"] | "";
     g_inCall = !strcmp(st, "active");
     g_callLive = g_inCall || !strcmp(st, "ringing");
+    g_duplex = g_inCall && g_dxOk && (doc["duplex"] | false);
+    if (g_state == ST_CALL && !g_duplex) {
+      stopPlayback();
+      setState(ST_IDLE);
+    } else if (g_duplex && g_state == ST_LISTENING && !g_cmdTurn) {
+      setState(ST_IDLE); // loop() yahan se ST_CALL mein le jaata hai
+    }
     heardSpeech = false; // call khatam: khula mic normal chup-timer pe wapas
     silenceMs = listenMs = 0;
     callWakeWord();
@@ -1365,6 +1613,8 @@ void handleText(uint8_t *payload, size_t len) {
     g_authFails = 0;
     otaConfirm();
     g_owner = (const char *)(doc["owner"] | "");
+    g_opus = !strcmp(doc["audio"] | "", "opus") && opusStart();
+    Serial.printf("[AUDIO] %s\n", g_opus ? "Opus" : "raw PCM");
     g_volume = constrain((int)(doc["volume"] | g_volume), 0, 100);
     if (!doc["muted"].isNull() && (bool)doc["muted"] != g_micMuted)
       setMicMuted((bool)doc["muted"], false); // app wala haal maano
@@ -1391,7 +1641,7 @@ void handleText(uint8_t *payload, size_t len) {
 
   } else if (!strcmp(type, "speak_start")) {
     if (turn != g_turn) {
-      if (g_state != ST_IDLE)
+      if (g_state != ST_IDLE && g_state != ST_CALL)
         return;     // baat-cheet chal rahi hai - purana/alag turn ignore
       g_turn = turn; // server ki taraf se (alarm/routine/dashboard speak)
     }
@@ -1441,9 +1691,19 @@ void handleText(uint8_t *payload, size_t len) {
 }
 
 void handleBinary(uint8_t *payload, size_t len) {
-  // Sirf current turn ka reply audio lo
-  if (g_state != ST_SPEAKING || g_playTurn != g_turn)
+  // Sirf current turn ka reply audio lo (ya do-tarfa call ki awaaz)
+  if (g_state != ST_CALL && (g_state != ST_SPEAKING || g_playTurn != g_turn))
     return;
+#if USE_OPUS
+  if (g_opus) {
+    static int16_t pcm[FRAME_SAMPLES];
+    int n = opus_decode(g_dec, payload, len, pcm, FRAME_SAMPLES, 0);
+    if (n <= 0)
+      return;
+    payload = (uint8_t *)pcm;
+    len = n * 2;
+  }
+#endif
   size_t sent = xStreamBufferSend(spkBuf, payload, len, 0);
   if (sent < len)
     Serial.println("[PLAY] buffer full - audio drop");
@@ -1804,8 +2064,8 @@ void sendHello() {
   d["token"] = g_token;
   d["fw"] = FW_VERSION;
   d["lang"] = DEVICE_LANG;
-  d["audio"] = "pcm16"; // extra field: abhi Opus nahi, raw PCM (server ignore
-                        // kar sakta hai)
+  d["audio"] = USE_OPUS && opusStart() ? "opus" : "pcm16"; // faisla server ke "welcome" mein
+  d["duplex"] = g_dxOk; // call mein dono saath bol sakte hain
   sendJson(d);
 }
 
@@ -1840,7 +2100,8 @@ void onWsDisconnected() {
     }
   }
   wsConnected = false;
-  g_callLive = g_inCall = false; // wapas judne par server call ka haal phir batata hai
+  g_opus = false;
+  g_callLive = g_inCall = g_duplex = false; // wapas judne par server call ka haal phir batata hai
   if (g_state != ST_IDLE) {
     stopPlayback();
     setState(ST_IDLE);
@@ -1904,6 +2165,19 @@ void handleSerial() {
           "[MOTOR] Testing Mouth(GPIO %d,%d) + Hand(GPIO %d,%d) EEP=%d\n",
           MOT_M1_A, MOT_M1_B, MOT_M2_A, MOT_M2_B, MOT_EEP);
       break;
+    case 'e':
+      echoTest();
+      break;
+    case 'W': { // W<spelling> = apna wake word ucchaaran, sirf W = hatao
+      String w = Serial.readStringUntil('\n');
+      w.trim();
+      w.toLowerCase();
+      prefs.putString("wakeword", w);
+      Serial.printf("[SR] Extra wake word: \"%s\" - restart\n", w.c_str());
+      delay(200);
+      ESP.restart();
+      break;
+    }
     case 'F': { // F<factory secret> + Enter (factory pe ek baar)
       String s = Serial.readStringUntil('\n');
       s.trim();
@@ -2044,6 +2318,10 @@ bool portalLoop() {
 }
 
 // ===================== Setup / Loop =====================
+#if USE_OPUS
+SET_LOOP_TASK_STACK_SIZE(32 * 1024); // Opus encoder stack pe kaam karta hai
+#endif
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -2060,6 +2338,7 @@ void setup() {
   alarmsLoad();
   pinMode(RESET_BTN, INPUT_PULLUP);
 
+  g_refDelay = prefs.getInt("refdly", 0);
   micQ = xQueueCreate(25, sizeof(Frame)); // 500 ms
   refQ = xQueueCreate(8, sizeof(RefFrame));
   spkStorage = (uint8_t *)heap_caps_malloc(SPK_BUF_BYTES + 1,
@@ -2085,6 +2364,10 @@ void setup() {
     xTaskCreatePinnedToCore(srDetectTask, "sr_det", 8192, nullptr, 4, nullptr,
                             0);
   }
+  g_dxOk = initDuplex();
+  Serial.printf("[CALL] Do-tarfa: %s (echo delay %d ms)\n", g_dxOk ? "ready" : "nahi, ek waqt ek taraf", g_refDelay);
+  if (g_dxOk)
+    xTaskCreatePinnedToCore(dxTask, "duplex", 6144, nullptr, 3, nullptr, 0);
   xTaskCreatePinnedToCore(micTask, "mic", 4096, nullptr, 5, nullptr, 1);
   xTaskCreatePinnedToCore(spkTask, "spk", 4096, nullptr, 5, nullptr, 1);
   xTaskCreatePinnedToCore(motorTask, "motor", 2048, nullptr, 2, nullptr, 0);
@@ -2094,7 +2377,7 @@ void setup() {
 
   ws.begin(SERVER_HOST, SERVER_PORT, SERVER_PATH);
 
-  Serial.println("[OK] Bina button ke \"Eleven\" ya \"Hello Eleven\" bolo");
+  Serial.println("[OK] Bina button ke \"Harikson\" ya \"Hello Harikson\" bolo");
 }
 
 void loop() {
@@ -2124,9 +2407,11 @@ void loop() {
 
   if (g_wakeReq) {
     g_wakeReq = false;
-    Serial.println("[SR] \"Eleven\" detected -> wake!");
+    Serial.println("[SR] Wake word -> wake!");
     startTurn(false);
   }
+  if (g_duplex && g_state == ST_IDLE && !g_playActive)
+    enterCall();
   if (g_followupAt && g_state == ST_IDLE &&
       (int32_t)(millis() - g_followupAt) >= 0) {
     g_followupAt = 0;
@@ -2138,7 +2423,7 @@ void loop() {
     g_srRearmAt = 0;
     g_srCleanReq = true;
     g_srActive = true;
-    Serial.println("[SR] \"Eleven\" / \"Hello Eleven\" ke liye ready");
+    Serial.println("[SR] \"Harikson\" ke liye ready");
   }
 
   processMic();

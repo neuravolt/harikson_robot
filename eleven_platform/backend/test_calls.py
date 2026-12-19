@@ -1,7 +1,8 @@
 """Calls, checked with simulated robots that follow the firmware's state machine (Prabhu_WS_Client.ino):
 which turn numbers it accepts in which state, when it opens its mic, when it stops listening.
-new=False is firmware 0.1.0 (mic closes at each pause), new=True keeps the mic open during a call.
-Real time, about 45 s each; run both at once: python3 test_calls.py old & python3 test_calls.py new; wait"""
+old = firmware 0.1.0 (mic closes at each pause), new = 0.2.0 keeps the mic open during a call,
+duplex = 0.3.0: both sides talk at once, over Opus.
+Real time, about 55 s each; run them at once: for f in old new duplex; do python3 test_calls.py $f & done; wait"""
 import asyncio
 import json
 import logging
@@ -16,6 +17,7 @@ import numpy as np  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import db  # noqa: E402
+import opus  # noqa: E402
 import server  # noqa: E402
 
 logging.getLogger("httpx2").setLevel(logging.WARNING)
@@ -54,8 +56,9 @@ def phrase(text):
 
 
 class Robot:
-    def __init__(self, did, token, new):
-        self.did, self.token, self.new = did, token, new
+    def __init__(self, did, token, new, duplex=False):
+        self.did, self.token, self.new, self.can_duplex, self.duplex = did, token, new, duplex, False
+        self.codec, self.bytes_up, self.bytes_down = opus.Link() if duplex else None, 0, 0
         self.inbox, self.mic, self.heard, self.log = asyncio.Queue(), [], [], []
         self.state, self.turn, self.play, self.ended, self.follow, self.open_at, self.in_call = "IDLE", 7, None, False, False, 0, False
         self.buf, self.silent, self.spoke, self.listen, self.cmd, self.muted = [], 0, False, 0, False, False
@@ -66,7 +69,13 @@ class Robot:
     async def receive(self): return await self.inbox.get()
 
     async def send_bytes(self, b):
-        if self.state == "SPEAKING" and self.play == self.turn:
+        self.bytes_down += len(b)
+        if self.codec:
+            b = self.codec.decode(b)
+            assert len(b) == 640
+        if self.state == "CALL":
+            self.buf.append(b)
+        elif self.state == "SPEAKING" and self.play == self.turn:
             self.buf.append(b)
 
     async def send_text(self, t):
@@ -75,7 +84,7 @@ class Robot:
         kind, turn = m["type"], m.get("turn")
         if kind == "speak_start":
             if turn != self.turn:
-                if self.state != "IDLE":
+                if self.state not in ("IDLE", "CALL"):
                     return
                 self.turn = turn
             self.buf, self.ended, self.follow, self.play, self.state = [], False, False, turn, "SPEAKING"
@@ -89,6 +98,16 @@ class Robot:
                 self.state = "IDLE"
         elif kind == "call" and self.new:
             self.in_call = m["state"] == "active"
+            self.duplex = self.in_call and self.can_duplex and m.get("duplex", False)
+            if (self.state == "CALL" and not self.duplex) or (self.duplex and self.state == "LISTENING" and not self.cmd):
+                self.state = "IDLE"
+        elif kind == "welcome" and self.can_duplex:
+            assert m["audio"] == "opus"
+
+    async def up(self, f):
+        for p in self.codec.encode(f) if self.codec else [f]:
+            self.bytes_up += len(p)
+            await self.inbox.put({"type": "websocket.receive", "bytes": p})
 
     async def tx(self, **m): await self.inbox.put({"type": "websocket.receive", "text": json.dumps(m)})
 
@@ -107,11 +126,18 @@ class Robot:
 
     async def run(self):
         srv = asyncio.create_task(server.device_ws(self))
-        await self.tx(type="hello", device_id=self.did, token=self.token)
+        await self.tx(type="hello", device_id=self.did, token=self.token, duplex=self.can_duplex, audio="opus" if self.codec else "pcm16")
         nxt = time.monotonic()
         try:
             while not srv.done():
-                if self.state == "SPEAKING":
+                if self.duplex and self.state == "IDLE":
+                    self.state, self.open_at, self.buf = "CALL", 0, []
+                if self.state == "CALL":  # both ways at once; silence is not sent
+                    if self.buf:
+                        self.heard.append(int(np.abs(np.frombuffer(self.buf.pop(0), "<i2")).max()))
+                    if self.mic:
+                        await self.up(self.mic.pop(0))
+                elif self.state == "SPEAKING":
                     if self.buf:
                         self.heard.append(int(np.abs(np.frombuffer(self.buf.pop(0), "<i2")).max()))
                     elif self.ended:
@@ -121,7 +147,7 @@ class Robot:
                     await self.start_turn("follow_up")
                 elif self.state == "LISTENING":
                     f = self.mic.pop(0) if self.mic else b"\0" * 640
-                    await self.inbox.put({"type": "websocket.receive", "bytes": f})
+                    await self.up(f)
                     self.listen += 20
                     if any(f):
                         self.spoke, self.silent = True, 0
@@ -279,6 +305,22 @@ async def scenario(new):
     await A.say(phrase("cancel"))
     await until(lambda: "Cancelled. Nothing was sent." in spoken, why="no consent, no recording")
 
+    # a call cuts into a message being read out; the message is not lost. An alarm is said again at once
+    await until(lambda: A.state == B.state == "IDLE" and not server.DELIVERING, why="quiet before the next call")
+    db.add_message(tb, "Nani", "A long story", to_device=B.did)
+    short, server.CALL_TONE = server.CALL_TONE, server.CALL_TONE * 30
+    reading = asyncio.create_task(server.deliver_messages(B.did))
+    await until(lambda: B.state == "SPEAKING", why="reading the message")
+    server.CALL_TONE = short
+    del spoken[:]
+    assert (await call("bina" + n))[0]
+    await until(lambda: any("Say answer" in x for x in spoken) and B.state == "LISTENING", 4, "the call cuts in")
+    assert await reading == 0 and [m["text"] for m in db.unheard_messages(tb)] == ["A long story"]
+    await B.tx(type="call_button")
+    await until(lambda: in_call(A, B), why="answered")
+    await B.tx(type="call_button")
+    await until(lambda: not db.unheard_messages(tb), 25, "the message is read after the call")
+
     # quiet hours, away, calls off, blocked: the robot stays silent
     server.db.set_away(tb, True)
     ok, say = await call("bina" + n)
@@ -323,10 +365,71 @@ async def scenario(new):
         await r.drop()
 
 
+async def duplex():
+    """Both talk at the same time and both are heard, over Opus; a robot without echo cancelling makes it turn-based."""
+    tens = [person(x)[1] for x in ("dia", "esha", "farah")]
+    cid = db.create_circle(tens[0], "Duo")["id"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE tenants SET quiet_start = '', quiet_end = ''")
+        for t in tens[1:]:
+            conn.execute("INSERT INTO circle_members (circle_id, tenant_id, role, joined_at) VALUES (?,?,'member',0)", (cid, t))
+    for t, d in zip(tens, "DEF"):
+        robot(t, d, True)
+    tone = lambda hz: [f.tobytes() for f in (9000 * np.sin(2 * np.pi * hz * np.arange(320 * 60) / 16000)).astype("<i2").reshape(-1, 320)]  # noqa: E731
+    D, E, F = (Robot(d, "tok-" + d, True, d != "F").on() for d in "DEF")
+    await until(lambda: set("DEF") <= set(server.ACTIVE_DEVICES), why="login")
+    ten = db.get_tenant_by_id(tens[0])
+    assert (await server.start_call(ten, "D", "esha"))[0]
+    server.say_soon("D", "Calling")
+    await until(lambda: D.state == "LISTENING", why="caller listening")
+    await E.tx(type="call_button")
+    await until(lambda: D.state == E.state == "CALL", why="both in two-way mode")
+    await asyncio.sleep(3)
+    await until(lambda: D.state == E.state == "CALL", why="prompts over")
+    D.heard.clear(); E.heard.clear(); D.bytes_up = E.bytes_down = 0
+    await asyncio.gather(D.say(tone(300)), E.say(tone(500)))
+    await until(lambda: sum(x > 6000 for x in D.heard) > 50 and sum(x > 6000 for x in E.heard) > 50, 3, "both heard at once")
+    assert D.state == E.state == "CALL" and D.bytes_up < 60 * 160, D.bytes_up  # under 64 kbit/s instead of 256
+    # a command in the middle stays private, then two-way talk goes on
+    await until(lambda: not D.mic and not E.buf and server.call_of("E")[1]["q"].empty(), why="line quiet")
+    await asyncio.sleep(0.2)
+    E.heard.clear()
+    heard_cmd, server.stt_sync = [], lambda pcm, voice="": heard_cmd.append(len(pcm)) or "mute"
+    await D.say(tone(400), wake=True)
+    await until(lambda: server.call_of("D")[1]["muted"], why="muted")
+    await until(lambda: D.state == "CALL", why="back to two-way")
+    await D.say(tone(300)); await asyncio.sleep(0.6)
+    assert max(heard_cmd) >= 640 * 55, heard_cmd
+    leaked = sum(x > 6000 for x in E.heard)
+    assert leaked == 0, f"{leaked} frames leaked"
+    server.call_of("D")[1]["muted"] = False
+    # an alarm in the call, a lost link, hanging up
+    await server.push_tts_to_device("E", "Medicine")
+    await until(lambda: E.state == "CALL", why="two-way after an alarm")
+    await D.drop()
+    D = Robot("D", "tok-D", True, True).on()
+    await until(lambda: D.state == "CALL", why="two-way after reconnect")
+    await D.tx(type="call_button")
+    await until(lambda: not server.CALLS and D.state == E.state == "IDLE", why="hung up")
+    # older robot on the other end
+    assert (await server.start_call(ten, "D", "farah"))[0]
+    await F.tx(type="call_button")
+    await until(lambda: D.state == F.state == "LISTENING" and D.in_call, why="turn-based")
+    assert not D.duplex and not server.call_of("D")[0]["duplex"]
+    await asyncio.sleep(3)
+    await until(lambda: D.state == F.state == "LISTENING", why="prompts over")
+    await D.say(tone(300)[:40])
+    await until(lambda: sum(x > 6000 for x in F.heard) > 30, why="F hears D")
+    await D.tx(type="call_button")
+    await until(lambda: not server.CALLS, why="over")
+    for r in (D, E, F):
+        await r.drop()
+
+
 async def main():
-    for new in [x == "new" for x in sys.argv[1:]] or [False, True]:
-        await asyncio.wait_for(scenario(new), 80)
-        print("calls ok with", "new" if new else "current", "firmware")
+    for f in sys.argv[1:] or ["old", "new", "duplex"]:
+        await asyncio.wait_for(duplex() if f == "duplex" else scenario(f == "new"), 110)
+        print("calls ok:", f)
 
 
 asyncio.run(main())

@@ -231,12 +231,14 @@ export default function Vault({ focus, circle, req, notify, token, devices, me, 
       </div>
 
       <h4 style={{ marginTop: 22 }}>📊 Polls</h4>
+      <p className="muted">Reunion by voice: "Harikson, plan a reunion with {circle.name} in Goa on 16 or 23 January". Friends say "vote for the 16th". Then you say "fix the reunion".</p>
       {extras.polls.map(p => {
         const total = p.votes.reduce((a, b) => a + b, 0)
         return (
           <div className="list-row" key={p.id} style={{ display: 'block', marginBottom: 8 }}>
             <div className="between">
               <b>{p.question}</b>
+              {p.reunion?.fixed && <span className="badge ok">Fixed: {fmtDay(new Date(p.reunion.fixed + 'T12:00').getTime() / 1000)}{p.reunion.time && `, ${p.reunion.time}`}{p.reunion.place && ` · ${p.reunion.place}`}</span>}
               <span className="muted">{p.closed ? 'closed' : `closes ${fmtDay(p.closes_at)}`} · {total} vote{total === 1 ? '' : 's'}</span>
             </div>
             {p.options.map((o, i) => (
