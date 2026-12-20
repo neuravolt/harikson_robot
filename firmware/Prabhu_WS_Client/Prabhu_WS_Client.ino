@@ -162,7 +162,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // apna token milta hai aur NVS mein save hota hai. Factory secret nahi hai to
 // dev robot ki tarah "test-token" use hota hai (server ELEVEN_ALLOW_TEST_TOKEN=1).
 #define DEVICE_TOKEN "test-token"
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 #define DEVICE_LANG "hi"
 
 // ===================== Pins =====================
@@ -553,6 +553,7 @@ char deviceId[16];
 int g_turn = 0;
 int g_playTurn = -1;
 int g_volume = 70; // 0..100%, server "welcome"/"config" se aata hai
+uint32_t g_volShowUntil = 0; // light pe volume dikhao
 bool g_volUnsent = false; // button se badla, server ko abhi nahi bataya
 bool g_micMuted = false; // privacy: wake word ignore (BOOT chhota press / app / voice), NVS "micmute"
 String g_owner = "";
@@ -615,6 +616,10 @@ void alarmsSet(JsonArrayConst items, bool save);
 #define VOL_UP_BTN 15 // side ke volume button, dabane pe LOW: ek press = 10%, dabaye rakho = chalta rahe
 #define VOL_DOWN_BTN 16
 #define VOL_STEP 10
+#define LIGHT_PIN 2      // RGB ring (WS2812B), chest button ke aas-paas
+#define LIGHT_ONBOARD 48 // ESP32 board ki apni RGB LED (kuch board pe 38), wahi rang
+#define LIGHT_N 8
+#define LIGHT_MAX 60 // 0..255, chamak ki seema: poora safed = lagbhag 0.12 A
 
 // Speaker task ke saath share
 volatile bool g_playActive = false;
@@ -931,6 +936,82 @@ void motorTask(void *) {
 
     digitalWrite(MOT_EEP, active ? HIGH : LOW);
     vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// ===================== RGB light =====================
+// Ek frame banao: neela = sun raha, ghoomta neela = soch raha, hara = bol raha / call,
+// laal = mic band, narangi = internet nahi (blink = Wi-Fi setup), halka safed = wake word ka intezaar
+void lightFrame(uint32_t t, uint8_t px[LIGHT_N][3]) {
+  memset(px, 0, LIGHT_N * 3);
+  auto all = [&](int r, int g, int b) {
+    for (int i = 0; i < LIGHT_N; i++)
+      px[i][0] = r, px[i][1] = g, px[i][2] = b;
+  };
+  const int M = LIGHT_MAX;
+  int wave = abs((int)(t % 2000) - 1000) * M / 1000; // 0..M..0, 2 second
+  bool blink = t % 1000 < 500;
+  static int voice = 0;
+  if ((int32_t)(g_volShowUntil - t) > 0) {
+    for (int i = 0; i < (g_volume * LIGHT_N + 99) / 100; i++)
+      px[i][0] = px[i][1] = px[i][2] = M / 2;
+  } else if (g_ringUntil) { // alarm
+    if (blink)
+      all(M, M, M);
+  } else if (g_callLive) {
+    all(0, max(wave, 4), 0);
+  } else if (g_state == ST_LISTENING) {
+    all(0, 0, M);
+  } else if (g_state == ST_WAIT_REPLY) {
+    int head = t / 90 % LIGHT_N;
+    for (int i = 0; i < 4; i++)
+      px[(head + LIGHT_N - i) % LIGHT_N][2] = M >> i;
+  } else if (g_state == ST_SPEAKING) {
+    int want = min((int)g_mouthLevel, 9000) * (M - 8) / 9000;
+    voice = max(want, voice * 4 / 5); // tez chadho, dheere utro
+    all(0, 8 + voice, 0);
+  } else if (g_portal) {
+    if (blink)
+      all(M, M / 4, 0);
+  } else if (g_micMuted) {
+    all(M / 3, 0, 0);
+  } else if (!wsConnected) {
+    all(M / 3, M / 12, 0);
+  } else {
+    all(2, 2, 2);
+  }
+}
+
+void lightTask(void *) {
+  static rmt_data_t sym[LIGHT_N * 24];
+  uint8_t px[LIGHT_N][3], old[LIGHT_N][3];
+  memset(old, 255, sizeof(old));
+  uint32_t sentAt = 0;
+  bool ok = rmtInit(LIGHT_PIN, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_3, 10000000); // 0.1 us
+  if (!ok)
+    Serial.println("[LIGHT] Ring start nahi hui");
+  for (;; vTaskDelay(pdMS_TO_TICKS(30))) {
+    uint32_t t = millis();
+    lightFrame(t, px);
+    if (!memcmp(px, old, sizeof(px)) && t - sentAt < 1000)
+      continue; // wahi rang: sirf har second dobara (ring baad mein lage to bhi chale)
+    memcpy(old, px, sizeof(px));
+    sentAt = t;
+    rgbLedWrite(LIGHT_ONBOARD, px[0][0] / 2, px[0][1] / 2, px[0][2] / 2);
+    if (!ok)
+      continue;
+    static const uint8_t GRB[3] = {1, 0, 2};
+    int n = 0;
+    for (int i = 0; i < LIGHT_N; i++)
+      for (int c = 0; c < 3; c++)
+        for (int bit = 7; bit >= 0; bit--, n++) {
+          bool one = px[i][GRB[c]] >> bit & 1;
+          sym[n].level0 = 1;
+          sym[n].duration0 = one ? 8 : 4;
+          sym[n].level1 = 0;
+          sym[n].duration1 = one ? 4 : 8;
+        }
+    rmtWrite(LIGHT_PIN, sym, LIGHT_N * 24, 50);
   }
 }
 
@@ -2086,6 +2167,7 @@ void checkVolume() {
     nextStep = 50; // 50 ms tika rahe tabhi asli press
   } else if (held && millis() - since >= nextStep) {
     nextStep = nextStep == 50 ? 600 : nextStep + 250;
+    g_volShowUntil = millis() + 1500;
     int v = constrain(g_volume + held * VOL_STEP, 0, 100);
     if (v != g_volume) {
       g_volume = v;
@@ -2401,6 +2483,7 @@ void setup() {
   pinMode(MIC_SW, INPUT_PULLUP);
   pinMode(VOL_UP_BTN, INPUT_PULLUP);
   pinMode(VOL_DOWN_BTN, INPUT_PULLUP);
+  xTaskCreatePinnedToCore(lightTask, "light", 4096, nullptr, 2, nullptr, 0);
 
   g_refDelay = prefs.getInt("refdly", 0);
   micQ = xQueueCreate(25, sizeof(Frame)); // 500 ms

@@ -4,7 +4,7 @@ import heapq, math, os, sys, uuid, zipfile
 import numpy as np
 
 W, H = 100.0, 75.0      # y = 0 is the BACK edge (Type-C, switch, ESP32 USB); the front edge faces the speaker
-NAME, TITLE, REV = "harikson_module_board", "Harikson module board", "1.6"
+NAME, TITLE, REV = "harikson_module_board", "Harikson module board", "1.7"
 P = 2.54
 
 # ---- parts: ref -> (value, footprint, [(pin, name, net, x, y, drill, pad)], outline shapes, label) ----
@@ -23,7 +23,7 @@ J1 = ["3V3", "3V3", "RST", "4", "5", "6", "7", "15", "16", "17", "18", "8", "3",
 J3 = ["GND", "TX", "RX", "1", "2", "42", "41", "40", "39", "38", "37", "36", "35", "0", "45", "48", "47", "21", "20", "19", "GND", "GND"]
 ESP = {"3V3": "3V3", "5V": "ESP_5V", "GND": "GND", "4": "MIC_SCK", "5": "MIC_WS", "6": "MIC_SD", "7": "MOUTH_IN1",
        "8": "MOUTH_IN2", "9": "HAND_IN3", "10": "HAND_IN4", "11": "MOTOR_EEP", "12": "SPK_BCLK", "13": "SPK_LRC",
-       "14": "SPK_DIN", "15": "VOL_UP", "16": "VOL_DOWN", "17": "RTC_SDA", "18": "RTC_SCL", "21": "MIC_SW", "47": "CHEST_BTN", "RST": "RESET"}
+       "14": "SPK_DIN", "15": "VOL_UP", "16": "VOL_DOWN", "17": "RTC_SDA", "18": "RTC_SCL", "2": "LED_SIG", "21": "MIC_SW", "47": "CHEST_BTN", "RST": "RESET"}
 first = row(EX, EY, 0, -P, [(n, ESP.get(n, "")) for n in J1], 1.0, 1.6)
 second = row(EX - 22.86, EY, 0, -P, [(n, ESP.get(n, "")) for n in J3], 1.0, 1.6, start=23)
 wide = [(n, a, net, x - P, y, d, p) for n, a, net, x, y, d, p in second]
@@ -51,6 +51,11 @@ jst("J3", "MOUTH N20", 5.5, 41, [("A", "MOUTH_A"), ("B", "MOUTH_B")], True)
 jst("J4", "HAND N20", 5.5, 52, [("A", "HAND_A"), ("B", "HAND_B")], True)
 # cable to the button board on the side wall: volume +, volume -, reset
 jst("J8", "SIDE BUTTONS", 94.5, 40, [("V+", "VOL_UP"), ("V-", "VOL_DOWN"), ("RST", "RESET"), ("GND", "GND")], True)
+# RGB ring (8 x WS2812B). GND is in the middle: a reversed cable then swaps only 5V and DATA, through R5, and burns nothing.
+# D3 lowers the ring's supply to about 4.3 V, so that the ESP32's 3.3 V signal counts as high
+jst("J9", "RGB LIGHT", 5.5, 28.5, [("5V", "LED_5V"), ("GND", "GND"), ("DATA", "LED_DATA")], True)
+part("D3", "1N4007", "DO41_P10.16", row(12.34, 35, P * 4, 0, [("K", "LED_5V"), ("A", "5V")], 1.1, 2.0), [rect(14.8, 33.7, 20, 36.3), ("line", 15.9, 33.7, 15.9, 36.3)], (11, 37.3))
+part("R5", "330R", "R_P7.62", row(43, 56.6, P * 3, 0, [("1", "LED_DATA"), ("2", "LED_SIG")], 0.8, 1.6), [rect(44.2, 55.6, 49.4, 57.6)], (45.2, 54.6))
 # USB-C power-only connector, 6 pins (TYPE-C-31-M-17, pads from the KiCad library), opening over the back edge.
 # Pads with a (width, height) size: drill 0 = top side only, else a slot for a shell leg. cc() turns the library's left-edge drawing by 90 degrees.
 CX, CY = 16.0, 2.9
@@ -81,7 +86,7 @@ part("R4", "100R", "R_P7.62", row(30.5, 10.6, P * 3, 0, [("1", "MIC_OFF"), ("2",
 part("J6", "CLOCK DS3231 (optional)", "HDR_1x4", row(96, 24, 0, P, [("SCL", "RTC_SCL"), ("SDA", "RTC_SDA"), ("VCC", "3V3"), ("GND", "GND")]), [rect(94.6, 22.5, 97.4, 33.1)], (91.2, 21.4))
 part("JP1", "USB POWER", "HDR_1x2", row(58.2, 14, 0, -P, [("1", "5V"), ("2", "ESP_5V")]), [rect(56.8, 10, 59.6, 15.5)], (54.6, 9))
 part("F1", "PTC 3A hold", "PTC_P5.08", row(21.5, 14, P * 2, 0, [("1", "VIN"), ("2", "5V")], 1.1, 2.2), [rect(18.5, 12, 29.6, 16)], (18.5, 11))
-part("D1", "1N5822", "DO201_P12.7", row(17.2, 22.3, -12.7, 0, [("K", "5V"), ("A", "GND")], 1.5, 2.8), [rect(6.3, 19.8, 15.4, 24.8), ("line", 14, 19.8, 14, 24.8)], (6.3, 26.1))
+part("D1", "1N5822", "DO201_P12.7", row(17.2, 22.3, -12.7, 0, [("K", "5V"), ("A", "GND")], 1.5, 2.8), [rect(6.3, 19.8, 15.4, 24.8), ("line", 14, 19.8, 14, 24.8)], (11.5, 26.1))
 part("D2", "1N5822", "DO201_P12.7", row(53.5, 14.6, -12.7, 0, [("K", "ESP_5V"), ("A", "5V")], 1.5, 2.8), [rect(42.6, 12.1, 51.7, 17.1), ("line", 50.3, 12.1, 50.3, 17.1)], (42.6, 18.4))
 part("C1", "1000uF 10V", "CP_D10_P5", row(25, 23.5, 5, 0, [("+", "5V"), ("-", "GND")], 1.0, 2.0), [circ(27.5, 23.5, 5.1)], (22.5, 17.5))
 part("C2", "470uF 10V", "CP_D8_P3.5", row(39.5, 49, 3.5, 0, [("+", "5V"), ("-", "GND")], 0.9, 1.8), [circ(41.25, 49, 4.1)], (37.3, 54.2))
@@ -99,10 +104,10 @@ TITLES, POS = {}, {}
 HOLES = [(4, 4), (96, 4), (4, 71), (96, 71)]
 
 # pin labels printed beside each pin: ref -> (dx, dy, rotation, justify)
-LABEL = {"J8": (2.8, 0, 0, "left"), "J3": (3, 0, 0, "left"), "J4": (3, 0, 0, "left"), "J6": (-1.8, 0, 0, "right"), **{k: (0, -3, 0, "") for k in ("J1", "J2", "J7")}, "U3": (0, -1.5, 90, "left")}
-TEXT = [("HARIKSON MODULE BOARD V1.6", 76, 72.2, 1.1), ("ANTENNA THIS END", 75.4, 66.6, 1.0), ("W", 62.738, 54.6 + 3.4, .8), ("N", 65.278, 54.6 + 3.4, .8), ("USE ONE ROW:", 75.4, 61.8, .8), ("W = 25.4 mm   N = 22.86 mm", 75.4, 63.2, .8), ("USB THIS END", 76.5, 5.5, 1.0), ("FRONT (SPEAKER SIDE)", 76, 70, .8),
-        ("Speaker wires go on", 48.4, 28, 0.8), ("the amplifier module", 48.4, 29.4, 0.8), ("JP1: ONLY IF TYPE-C IS EMPTY", 48.5, 20.8, 0.8), ("CHIP SIDE UP", 26.1, 46.5, 0.8), ("LABELS DOWN", 26.1, 48.1, 0.8), ("K", 14.7, 22.3, 0.8), ("K", 51, 14.6, 0.8),
-        ("DESIGNED BY", 13.5, 30, 1.1), ("NEURAVOLT TECHNOLOGY", 13.5, 32.2, 1.2), ("5V ONLY", 26, 4, 1.0), ("OFF", 28, 3, .8), ("ON", 39.8, 3, .8)]
+LABEL = {"J9": (3, 0, 0, "left"), "J8": (2.8, 0, 0, "left"), "J3": (3, 0, 0, "left"), "J4": (3, 0, 0, "left"), "J6": (-1.8, 0, 0, "right"), **{k: (0, -3, 0, "") for k in ("J1", "J2", "J7")}, "U3": (0, -1.5, 90, "left")}
+TEXT = [("HARIKSON MODULE BOARD V1.7", 76, 72.2, 1.1), ("ANTENNA THIS END", 75.4, 66.6, 1.0), ("W", 62.738, 54.6 + 3.4, .8), ("N", 65.278, 54.6 + 3.4, .8), ("USE ONE ROW:", 75.4, 61.8, .8), ("W = 25.4 mm   N = 22.86 mm", 75.4, 63.2, .8), ("USB THIS END", 76.5, 5.5, 1.0), ("FRONT (SPEAKER SIDE)", 76, 70, .8),
+        ("Speaker wires go on", 48.4, 28, 0.8), ("the amplifier module", 48.4, 29.4, 0.8), ("JP1: ONLY IF TYPE-C IS EMPTY", 48.5, 20.8, 0.8), ("CHIP SIDE UP", 26.1, 46.5, 0.8), ("LABELS DOWN", 26.1, 48.1, 0.8), ("K", 14.7, 22.3, 0.8), ("K", 51, 14.6, 0.8), ("K", 12.34, 33.3, 0.8),
+        ("DESIGNED BY", 18.2, 29.4, 1.1), ("NEURAVOLT TECHNOLOGY", 18.2, 31.6, 1.2), ("5V ONLY", 26, 4, 1.0), ("OFF", 28, 3, .8), ("ON", 39.8, 3, .8)]
 
 # ---- checks on the netlist ----
 nets, allp, TOP = {}, [], set()
@@ -131,7 +136,7 @@ def netlist():
 # ---- router: A* on a 0.254 mm grid, 2 layers ----
 G, CLR = 0.254, 0.25
 netlist()
-WIDTH = {"GND": 0.8, "3V3": 0.6, "5V": 2.0, "VIN": 2.4, "ESP_5V": 1.2, "MIC_3V3": .6, "CC1": .3, "CC2": .3, "MOUTH_A": 1.2, "MOUTH_B": 1.2, "HAND_A": 1.2, "HAND_B": 1.2}
+WIDTH = {"GND": 0.8, "3V3": 0.6, "5V": 2.0, "VIN": 2.4, "ESP_5V": 1.2, "LED_5V": .8, "MIC_3V3": .6, "CC1": .3, "CC2": .3, "MOUTH_A": 1.2, "MOUTH_B": 1.2, "HAND_A": 1.2, "HAND_B": 1.2}
 VIA, VDR = 1.0, 0.55                     # EasyEDA's import rules want holes over 0.5 mm
 tracks, vias = [], []                       # (net, layer, x1, y1, x2, y2, w), (net, x, y)
 def seg_dist(x1, y1, x2, y2):
@@ -212,7 +217,7 @@ def route(net):
             last = d
         if pt(a) != pt(path[-1]): tracks.append((net, a[0], *pt(a), *pt(path[-1]), w))
 ORDER = ["VIN", "CC1", "CC2", "5V", "ESP_5V", "MOUTH_A", "MOUTH_B", "HAND_A", "HAND_B", "SPK_DIN", "SPK_BCLK", "SPK_LRC", "MIC_SCK", "MIC_WS", "MIC_SD",
-         "MOUTH_IN1", "MOUTH_IN2", "HAND_IN3", "HAND_IN4", "MOTOR_EEP", "RTC_SDA", "RTC_SCL", "CHEST_BTN", "VOL_UP", "VOL_DOWN", "RESET", "MIC_SW", "MIC_OFF", "MIC_3V3", "3V3", "GND"]
+         "MOUTH_IN1", "MOUTH_IN2", "HAND_IN3", "HAND_IN4", "MOTOR_EEP", "RTC_SDA", "RTC_SCL", "CHEST_BTN", "VOL_UP", "VOL_DOWN", "LED_5V", "LED_DATA", "LED_SIG", "RESET", "MIC_SW", "MIC_OFF", "MIC_3V3", "3V3", "GND"]
 def route_all():
     assert set(ORDER) == set(nets)
     order = list(ORDER)
@@ -286,7 +291,7 @@ def pcb():
         if int(n) <= 22: texts.append((name, x - 1.3, y, .8, "right"))
         elif x > EX - 24: texts.append((name, x + 1.3, y, .8, "left"))
     for n, name, net, x, y, d, s in parts.get("U2", {"pins": ()})["pins"]: texts.append((name, x + (1.3 if int(n) < 7 else -1.3), y, .8, "left" if int(n) < 7 else "right"))
-    title = TITLES or {"J1": "MIC 1 INMP441", "J2": "MIC 2 INMP441", "J3": "MOUTH MOTOR", "J4": "HAND MOTOR", "J5": "TYPE-C", "J6": "CLOCK", "J7": "BUTTON", "JP1": "USB", "SW1": "MIC SWITCH", "J8": "BUTTONS",
+    title = TITLES or {"J1": "MIC 1 INMP441", "J2": "MIC 2 INMP441", "J3": "MOUTH MOTOR", "J4": "HAND MOTOR", "J5": "TYPE-C", "J6": "CLOCK", "J7": "BUTTON", "JP1": "USB", "SW1": "MIC SWITCH", "J8": "BUTTONS", "J9": "LIGHT",
              "U1": "ESP32-S3 N16R8", "U2": "HW-627", "U3": "MAX98357A", "F1": "PTC 3A", **{r: p["value"] for r, p in parts.items() if r[0] in "RCD"}}
     texts += [(t, parts[r]["at"][0] + len(r) * .85 + .6, parts[r]["at"][1], .8, "left") for r, t in title.items() if r not in BOTTOM]
     for r in [c for c in ("C1", "C2", "C3", "C4") if c in parts]: n, _, _, x, y, _, s = parts[r]["pins"][0]; texts.append(("+", x - s / 2 - .5, y - 1.2, 1.0))
@@ -303,7 +308,7 @@ def pcb():
 def sch():
     lib, sym, lab = [], [], []
     pos = POS or {"U1": (150, 100), "U2": (235, 60), "U3": (235, 110), "J1": (45, 45), "J2": (45, 75), "J6": (45, 102), "R1": (45, 122), "J7": (45, 138), "J3": (330, 50), "J4": (330, 70),
-           "SW1": (330, 150), "R4": (330, 175), "J8": (330, 195), "C9": (45, 245), "C8": (330, 215), "J5": (45, 160), "R2": (90, 155), "R3": (90, 170), "F1": (45, 185), "D1": (45, 205), "C1": (45, 225), "D2": (150, 185), "JP1": (150, 205), "C2": (235, 150), "C5": (235, 170), "C3": (235, 190), "C6": (235, 210), "C4": (330, 100), "C7": (330, 120)}
+           "SW1": (330, 150), "R4": (330, 175), "J9": (150, 225), "D3": (150, 245), "R5": (235, 230), "J8": (330, 195), "C9": (45, 245), "C8": (330, 215), "J5": (45, 160), "R2": (90, 155), "R3": (90, 170), "F1": (45, 185), "D1": (45, 205), "C1": (45, 225), "D2": (150, 185), "JP1": (150, 205), "C2": (235, 150), "C5": (235, 170), "C3": (235, 190), "C6": (235, 210), "C4": (330, 100), "C7": (330, 120)}
     g = 1.27
     for ref, p in parts.items():
         seen, pins = set(), []

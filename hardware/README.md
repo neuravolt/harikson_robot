@@ -1,4 +1,4 @@
-# Harikson module board V1.6 and button board V1.0
+# Harikson module board V1.7 and button board V1.0
 
 A 100 x 75 mm, 2-layer carrier board for the robot's base. The ready-made modules solder or plug into it, and everything outside the board plugs in with JST connectors. A second, small board (70 x 16 mm) holds the volume -, volume + and reset buttons on the right side wall.
 
@@ -66,7 +66,7 @@ Order the smallest batch first.
 
 ## Plugs
 
-Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female plug (XHP-2, XHP-4 or XHP-6) with crimped wires. Cables sold ready-made can have their wires in reverse order, so follow the names printed on the board, not the wire colours.
+Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female plug (XHP-2, XHP-3, XHP-4 or XHP-6) with crimped wires. Cables sold ready-made can have their wires in reverse order, so follow the names printed on the board, not the wire colours.
 
 | Socket | Goes to | Pins in order |
 |---|---|---|
@@ -76,9 +76,11 @@ Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female pl
 | J3 (2 pins) | Mouth motor | A, B |
 | J4 (2 pins) | Hand motor | A, B |
 | J8 (4 pins) | Button board J1, plug on both ends | V+, V-, RST, GND |
+| J9 (3 pins) | RGB ring (8 x WS2812B) around the chest button | 5V, GND, DATA |
 
 - **The two mic cables are not the same:** L/R is GND on J1 and 3.3 V on J2. That is how the robot tells the mics apart.
 - The J8 cable must join the same names at both ends (V+ to V+, GND to GND). Some ready-made cables are reversed: check with a multimeter first.
+- RGB ring: 5V to VCC, GND to GND, DATA to **DI** (not DO). The ring is usually 32 mm outside and 18 mm inside, so the chest button's front ring and nut must be under about 16 mm. Measure yours first.
 - Keep mic wires under about 20 cm and away from the motor wires.
 - If a motor turns the wrong way, swap its two wires.
 - Speaker wires go on the amplifier module's own two screws, never to GND. Use a 4 ohm, 3 W speaker.
@@ -96,6 +98,23 @@ Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female pl
 
 **Find the switch's OFF side with a multimeter before marking the box:** in OFF, VDD to GND on J1 reads about 100 ohm with the power off.
 
+## Light colours (firmware 0.6.0)
+
+| Light | Robot is |
+|---|---|
+| Very dim white | Waiting for the wake word |
+| Blue | Listening |
+| Blue, going round | Thinking |
+| Green, moving with the voice | Speaking |
+| Green, slow blink | In a call, or ringing |
+| Red, dim | Mic off |
+| Orange, dim | No connection to the server |
+| Orange, blinking | Wi-Fi setup |
+| White, blinking | Alarm |
+| White, 0 to 8 LEDs | Volume, after a button press |
+
+The brightness is limited so that the ring takes about 0.12 A at most (`LIGHT_MAX`). The ESP32 board's own RGB LED, if it has one on GPIO 48, shows the same colours.
+
 ## Connections
 
 `board_connections.png` and `board_connections_bottom.png` show GND, 5V, 3.3V and the mic supply in colour.
@@ -110,6 +129,7 @@ Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female pl
 | Mic-off switch | 21 |
 | Chest button | 47 |
 | Volume + / - | 15 / 16 |
+| RGB ring DATA, through R5 | 2 |
 | Reset button | RST |
 | J6 DS3231 clock SDA / SCL (optional, no firmware support yet) | 17 / 18 |
 
@@ -124,6 +144,10 @@ Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female pl
 | J8, and J1 of the button board | JST-XH 4-pin straight socket, B4B-XH-A (2 pieces), and one 4-wire cable with XHP-4 plugs at both ends |
 | Button board SW1, SW2 | Ordinary 6 x 6 mm push button, 4 legs, 8.5 mm tall |
 | Button board SW3 | Ordinary 6 x 6 mm push button, 4 legs, 5 mm tall |
+| J9 | JST-XH 3-pin straight socket, B3B-XH-A, with an XHP-3 plug |
+| RGB ring | 8 x WS2812 ring (CJMCU-8) |
+| D3 | 1N4007 diode: lowers the ring's supply to about 4.3 V, so that it reads the 3.3 V signal |
+| R5 | 330 ohm |
 | F1 | Resettable fuse, 3 A hold |
 | D1, D2 | 1N5822 diode |
 | C1 / C2 / C3 | 1000 uF / 470 uF / 220 uF, 10 V or more |
@@ -140,9 +164,9 @@ Sockets are JST-XH, 2.5 mm, on the board. The cable needs the matching female pl
 Every part's number and value is printed on the board.
 
 1. J5 first (small pads: use flux and a fine tip, and solder its four legs well).
-2. R1 to R4, D1 and D2. The stripe on each diode goes to the side marked **K**.
+2. R1 to R5, D1, D2 and D3. The stripe on each diode goes to the side marked **K**.
 3. C5 to C9, SW1 and F1.
-4. J1, J2, J3, J4, J7, J8, J6 and JP1. Put the sockets so the body matches the printed box.
+4. J1, J2, J3, J4, J7, J8, J9, J6 and JP1. Put the sockets so the body matches the printed box.
 5. C4, C3, C2, C1. The long leg goes to the **+** mark, which is the square pad.
 6. Do the first power-up check below, then fit U2 (chip side up), U3 and U1.
 7. Button board: the three buttons on the side marked VOL - / VOL + / RESET, the socket on the other side.

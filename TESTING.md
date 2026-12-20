@@ -218,3 +218,11 @@ Say each after the wake word:
 - [ ] Wi-Fi off, change the volume, Wi-Fi on → the robot keeps it and the app shows it
 - [ ] Reset pinhole → restarts, pairing kept
 - [ ] Motors running for a minute → no restarts and no volume change by themselves
+
+## 20. RGB light (board V1.7, firmware 0.6.0)
+- [ ] Idle: very dim white. Say "Harikson" → blue; thinking → blue goes round; speaking → green moves with the voice
+- [ ] Colours are right (blue is blue, not green or red) and do not flicker while music plays
+- [ ] Mic switch off → dim red. Wi-Fi off → dim orange. Chest button 3 s → orange blinks
+- [ ] Volume + / - → white, more LEDs for louder, gone after about 1.5 seconds
+- [ ] Alarm → white blinks; call → green slow blink
+- [ ] With the light on, the wake word still works from 2 m (no noise on the mics)
