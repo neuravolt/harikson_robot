@@ -200,3 +200,21 @@ Say each after the wake word:
 - [ ] Serial shows `[AUDIO] Opus` after login (needs the Opus library and `USE_OPUS 1`); replies and music sound clean
 - [ ] "Harikson, plan a reunion with College Gang in Goa on 16 or 23 January" → friends' robots announce it
 - [ ] Friend: "vote for the 16th". You: "how is the reunion going", then "fix the reunion at 5 pm" → everyone is told, and reminded at 18:00 the day before
+
+## 18. Board V1.3: switch, chest button, motors (firmware 0.4.0)
+- [ ] Mic-off switch off → falling tone, app shows Muted, "Harikson" does nothing; unmuting in the app goes back to Muted
+- [ ] Switch on → rising tone, the wake word works again
+- [ ] Power on with the switch already off → muted
+- [ ] Chest button short press → the robot listens; while it speaks → it stops and listens
+- [ ] Chest button during an alarm → alarm stops; on a ringing call → answers; in a call → ends it
+- [ ] Chest button held 3 s → setup hotspot; held 15 s → factory reset
+- [ ] Reset pinhole → restarts, pairing kept
+- [ ] Mouth and hand motors move, do not stall, and stay cool after 5 minutes (serial `t`)
+
+## 19. Button board: volume and reset (board V1.6, firmware 0.5.0)
+- [ ] Volume + and - short press → 10% up or down with a short beep; the app's slider follows within about 10 seconds
+- [ ] Hold volume - → goes down to 0; hold volume + → goes up to 100
+- [ ] Press while music plays → the music gets louder or quieter at once
+- [ ] Wi-Fi off, change the volume, Wi-Fi on → the robot keeps it and the app shows it
+- [ ] Reset pinhole → restarts, pairing kept
+- [ ] Motors running for a minute → no restarts and no volume change by themselves

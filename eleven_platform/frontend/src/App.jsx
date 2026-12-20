@@ -160,6 +160,14 @@ export default function App() {
   }
 
   useEffect(() => { loadAll() }, [token])
+  // The robot has its own volume and mute buttons: keep the screen in step while it is open
+  useEffect(() => {
+    if (!token) return
+    const t = setInterval(() => {
+      if (!document.hidden) req('/api/devices').then(r => setDevices(r.devices)).catch(() => {})
+    }, 10000)
+    return () => clearInterval(t)
+  }, [token])
 
   async function loadAdmin() {
     try {

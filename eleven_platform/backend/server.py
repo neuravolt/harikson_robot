@@ -3640,6 +3640,12 @@ async def device_ws(ws: WebSocket):
                 db.set_device_audio_state(state["tenant_id"], state["device_id"], muted=bool(m.get("muted")))
                 call_mic(state["device_id"], bool(m.get("muted")))
 
+            elif t == "volume" and state["tenant_id"]:  # volume + / - on the robot: keep the app and the AI in step
+                v = m.get("volume")
+                if type(v) is int:
+                    state["volume"] = max(0, min(100, v))
+                    db.set_device_audio_state(state["tenant_id"], state["device_id"], volume=state["volume"])
+
             elif t == "call_button" and state["device_id"]:
                 call_button(state["device_id"])
 

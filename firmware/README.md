@@ -33,6 +33,13 @@ esp32s3.menu.PartitionScheme.esp_sr_16.upload.maximum_size=6291456
 | Speaker MAX98357A | BCLK 12, LRC 13, DIN 14 |
 | Motors DRV8833 | EEP 11, mouth 7/8, hand 9/10 |
 | BOOT button | GPIO 0 |
+| Mic-off switch (board V1.3, LOW = off) | GPIO 21 |
+| Chest button (board V1.3, LOW = pressed) | GPIO 47 |
+| Volume + / - (button board, LOW = pressed) | GPIO 15 / 16 |
+
+Firmware 0.5.0: volume + / - change 10% a press (hold to repeat), also offline; the robot tells the server, so the app follows.
+
+Firmware 0.4.0: chest button short press = talk (also stops an alarm, answers or ends a call), 3 s = Wi-Fi setup, 15 s = factory reset. With the switch off, the app cannot unmute. `MOT_MAX 153` keeps the 3 V N20 motors at 3 V average from the 5 V supply.
 
 ## Server switch
 `#define USE_TLS` near the top:

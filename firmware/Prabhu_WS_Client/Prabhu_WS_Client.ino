@@ -162,7 +162,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // apna token milta hai aur NVS mein save hota hai. Factory secret nahi hai to
 // dev robot ki tarah "test-token" use hota hai (server ELEVEN_ALLOW_TEST_TOKEN=1).
 #define DEVICE_TOKEN "test-token"
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.5.0"
 #define DEVICE_LANG "hi"
 
 // ===================== Pins =====================
@@ -182,6 +182,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 #define MOT_M1_B 8  // Mouth IN2 -> OUT2
 #define MOT_M2_A 9  // Hand  IN3 -> OUT3
 #define MOT_M2_B 10 // Hand IN4 -> OUT4
+#define MOT_MAX 153 // N20 3 V motor, 5 V supply: 153/255 = 3 V average. 6 V motor ho to 255
 
 // ===================== Audio settings =====================
 #define RATE 16000
@@ -552,6 +553,7 @@ char deviceId[16];
 int g_turn = 0;
 int g_playTurn = -1;
 int g_volume = 70; // 0..100%, server "welcome"/"config" se aata hai
+bool g_volUnsent = false; // button se badla, server ko abhi nahi bataya
 bool g_micMuted = false; // privacy: wake word ignore (BOOT chhota press / app / voice), NVS "micmute"
 String g_owner = "";
 bool g_callLive = false;        // ghanti ya baat chal rahi hai (BOOT = uthao/kaato)
@@ -606,6 +608,13 @@ void alarmsSet(JsonArrayConst items, bool save);
 #define RESET_BTN GPIO_NUM_0
 #define WIFI_HOLD_MS 3000 // BOOT 3 s (chhod do 8 s se pehle) = Wi-Fi setup
 #define RESET_HOLD_MS 8000
+// Board V1.3 (kuch na laga ho to pull-up ki wajah se purane wiring pe bhi theek)
+#define CHEST_BTN 47 // dabane pe LOW: chhota press = baat karo, 3 s = Wi-Fi setup, 15 s = factory reset
+#define CHEST_RESET_MS 15000
+#define MIC_SW 21 // mic-off switch: LOW = mic ki power kati hui
+#define VOL_UP_BTN 15 // side ke volume button, dabane pe LOW: ek press = 10%, dabaye rakho = chalta rahe
+#define VOL_DOWN_BTN 16
+#define VOL_STEP 10
 
 // Speaker task ke saath share
 volatile bool g_playActive = false;
@@ -788,6 +797,8 @@ void playClip(const int16_t *pcm, size_t n) {
 
 // Mic band/chalu: girta sur = band, chadhta sur = chalu. Server ko bhi batao (app sync).
 void setMicMuted(bool m, bool tellServer) {
+  if (!m && digitalRead(MIC_SW) == LOW) // switch band hai: app/awaaz se chalu nahi ho sakta
+    m = tellServer = true;
   bool changed = (m != g_micMuted);
   g_micMuted = m;
   prefs.putBool("micmute", m);
@@ -817,6 +828,7 @@ void printHelp() {
                  "ke liye)   BOOT 8 s = factory reset");
   Serial.println("           BOOT chhota press = mic mute/unmute (alarm baj raha ho "
                  "to alarm band, call ho to uthao/kaato)   BOOT 3 s = Wi-Fi setup");
+  Serial.println("           Chest button: chhota press = baat karo   3 s = Wi-Fi setup   15 s = factory reset");
 }
 
 // ===================== HW-627 (DRV8833) Motors =====================
@@ -826,7 +838,7 @@ volatile uint8_t g_gestureReq = 0; // 1=wave, 2=raise, 3=rest, 4=test
 // DRV8833: PWM on one IN pin, other LOW = speed control (same wiring).
 // speed -255..255; tune the 110..220 values in motorTask if a motor stalls.
 void setMotorRaw(int pinA, int pinB, int speed) {
-  speed = constrain(speed, -255, 255);
+  speed = constrain(speed, -MOT_MAX, MOT_MAX);
   analogWrite(pinA, speed > 0 ? speed : 0);
   analogWrite(pinB, speed < 0 ? -speed : 0);
 }
@@ -1615,7 +1627,8 @@ void handleText(uint8_t *payload, size_t len) {
     g_owner = (const char *)(doc["owner"] | "");
     g_opus = !strcmp(doc["audio"] | "", "opus") && opusStart();
     Serial.printf("[AUDIO] %s\n", g_opus ? "Opus" : "raw PCM");
-    g_volume = constrain((int)(doc["volume"] | g_volume), 0, 100);
+    if (!g_volUnsent) // offline mein button dabaya tha to wahi sahi, server ko bhej denge
+      g_volume = constrain((int)(doc["volume"] | g_volume), 0, 100);
     if (!doc["muted"].isNull() && (bool)doc["muted"] != g_micMuted)
       setMicMuted((bool)doc["muted"], false); // app wala haal maano
     Serial.printf("[LOGIN] OK. Owner=%s volume=%d%%\n", g_owner.c_str(),
@@ -1681,8 +1694,10 @@ void handleText(uint8_t *payload, size_t len) {
                   (int)(doc["times"] | 1));
 
   } else if (!strcmp(type, "config")) {
-    if (!doc["volume"].isNull())
+    if (!doc["volume"].isNull()) {
       g_volume = constrain((int)doc["volume"], 0, 100);
+      g_volUnsent = false;
+    }
     if (!doc["muted"].isNull())
       setMicMuted((bool)doc["muted"], false);
     Serial.printf("[CONFIG] volume=%d%%\n", g_volume);
@@ -1798,17 +1813,18 @@ bool registerDevice() {
 void portalStart(uint32_t forMs);
 
 void factoryReset() {
-  Serial.println("[RESET] BOOT 8 s - factory reset");
+  Serial.println("[RESET] Factory reset");
   if (g_state != ST_IDLE) {
     stopPlayback();
     setState(ST_IDLE);
   }
   g_volume = 70;
+  g_volUnsent = false;
   g_owner = "";
   g_alarmCount = 0; // naye owner ke liye saaf
   g_ringUntil = 0;
   prefs.remove("alarms");
-  g_micMuted = false;
+  g_micMuted = digitalRead(MIC_SW) == LOW;
   prefs.remove("micmute");
   if (!g_factorySecret.length()) {
     Serial.println("[RESET] Factory secret nahi (dev robot) - sirf local reset");
@@ -2029,13 +2045,11 @@ void alarmLoop() {
     alarmsSave();
 }
 
-void checkResetButton() {
-  static uint32_t pressedAt = 0;
-  static bool fired = false;
-  if (digitalRead(RESET_BTN) == LOW) {
+void checkButton(int pin, uint32_t resetMs, uint32_t &pressedAt, bool &fired) {
+  if (digitalRead(pin) == LOW) {
     if (!pressedAt)
       pressedAt = millis() | 1;
-    else if (!fired && millis() - pressedAt >= RESET_HOLD_MS) {
+    else if (!fired && millis() - pressedAt >= resetMs) {
       fired = true;
       factoryReset();
     }
@@ -2044,16 +2058,62 @@ void checkResetButton() {
       g_ringUntil = 0; // chhota press = alarm band
       Serial.println("[ALARM] Band");
     } else if (pressedAt && !fired && millis() - pressedAt >= WIFI_HOLD_MS) {
-      portalStart(10UL * 60 * 1000); // 3-8 s hold = Wi-Fi badlo (10 min)
+      portalStart(10UL * 60 * 1000); // 3 s hold = Wi-Fi badlo (10 min)
     } else if (pressedAt && !fired && g_callLive && millis() - pressedAt >= 50) {
       JsonDocument d; // ghanti = uthao, baat = kaato
       d["type"] = "call_button";
       sendJson(d);
     } else if (pressedAt && !fired && millis() - pressedAt >= 50) {
-      setMicMuted(!g_micMuted, true); // chhota press = mic band/chalu
+      if (pin == CHEST_BTN)
+        startTurn(false); // wake word jaisa: suno (bol raha ho to ruk jao)
+      else
+        setMicMuted(!g_micMuted, true); // chhota press = mic band/chalu
     }
     pressedAt = 0;
     fired = false;
+  }
+}
+
+// Volume + / -: turant asar, button chhodne pe server ko batao (app ka slider saath rahe)
+void checkVolume() {
+  static int held = 0; // +1, -1, 0
+  static uint32_t since = 0, nextStep = 0;
+  int up = digitalRead(VOL_UP_BTN) == LOW, down = digitalRead(VOL_DOWN_BTN) == LOW;
+  int now = up - down; // dono saath = kuch nahi
+  if (now != held) {
+    held = now;
+    since = millis();
+    nextStep = 50; // 50 ms tika rahe tabhi asli press
+  } else if (held && millis() - since >= nextStep) {
+    nextStep = nextStep == 50 ? 600 : nextStep + 250;
+    int v = constrain(g_volume + held * VOL_STEP, 0, 100);
+    if (v != g_volume) {
+      g_volume = v;
+      g_volUnsent = true;
+      Serial.printf("[VOL] %d%%\n", v);
+    }
+    if (g_state == ST_IDLE) // bolte waqt tone nahi, farak waise hi sunai deta hai
+      playTone(660.0f, 60, 9000.0f * g_volume / 100.0f);
+  } else if (!held && g_volUnsent && wsConnected && g_welcomed) {
+    g_volUnsent = false;
+    JsonDocument d;
+    d["type"] = "volume";
+    d["volume"] = g_volume;
+    sendJson(d);
+  }
+}
+
+void checkButtons() {
+  checkVolume();
+  static uint32_t bootAt = 0, chestAt = 0, swAt = 0;
+  static bool bootFired = false, chestFired = false, swOff = false;
+  checkButton(RESET_BTN, RESET_HOLD_MS, bootAt, bootFired);
+  checkButton(CHEST_BTN, CHEST_RESET_MS, chestAt, chestFired);
+  if ((digitalRead(MIC_SW) == LOW) == swOff) {
+    swAt = millis();
+  } else if (millis() - swAt >= 50) {
+    swOff = !swOff;
+    setMicMuted(swOff, true);
   }
 }
 
@@ -2337,6 +2397,10 @@ void setup() {
   otaCheckBoot();
   alarmsLoad();
   pinMode(RESET_BTN, INPUT_PULLUP);
+  pinMode(CHEST_BTN, INPUT_PULLUP);
+  pinMode(MIC_SW, INPUT_PULLUP);
+  pinMode(VOL_UP_BTN, INPUT_PULLUP);
+  pinMode(VOL_DOWN_BTN, INPUT_PULLUP);
 
   g_refDelay = prefs.getInt("refdly", 0);
   micQ = xQueueCreate(25, sizeof(Frame)); // 500 ms
@@ -2381,7 +2445,7 @@ void setup() {
 }
 
 void loop() {
-  checkResetButton();
+  checkButtons();
   alarmLoop();
   if (portalLoop()) {
     handleSerial();

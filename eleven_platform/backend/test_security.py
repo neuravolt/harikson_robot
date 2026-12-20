@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 
 os.environ["ELEVEN_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
 os.environ.pop("ELEVEN_ALLOW_TEST_TOKEN", None)
@@ -179,6 +180,15 @@ with c.websocket_connect("/v1/device") as ws:
     assert c.delete(f"/api/alarms/{aid}", headers=B).json() == {"ok": True}  # other account: nothing happens
     assert c.delete(f"/api/alarms/{aid}", headers=A).status_code == 200
     assert all(i["id"] != aid for i in json.loads(ws.receive_text())["items"])
+    # Volume + / - on the robot: the app shows it; nonsense is ignored, the link stays up
+    vol = lambda: next(d["volume"] for d in c.get("/api/devices", headers=A).json()["devices"] if d["device_id"] == "PR-2")  # noqa: E731
+    for sent, want in ((40, 40), ("x", 40), (None, 40), (True, 40), (250, 100), (-5, 0), (70, 70)):
+        ws.send_text(json.dumps({"type": "volume", "volume": sent}))
+        ws.send_text(json.dumps({"type": "status", "rssi": -50}))
+        for _ in range(50):
+            if vol() == want: break
+            time.sleep(.02)
+        assert vol() == want, (sent, vol())
 db.create_alarm(db.ensure_dev_device("PR-2", new)["tenant_id"], "PR-2", "alarm", "old", 1, False)
 with db.get_conn() as conn:
     conn.execute("UPDATE alarms SET fired = 1 WHERE label = 'old'")
