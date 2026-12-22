@@ -1,4 +1,5 @@
 :root {
+  --logo-light: #6f9bff;
   --bg: #050814;
   --surface: rgba(16, 23, 42, 0.72);
   --surface-solid: #10172a;
@@ -403,6 +404,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 /* Light theme: html[data-theme=light], chosen in the sidebar (Auto follows the phone/computer) */
 :root[data-theme="light"] {
+  --logo-light: #1b4fd6;
   --bg: #f3f5fa;
   --surface: rgba(255, 255, 255, 0.88);
   --surface-solid: #ffffff;
