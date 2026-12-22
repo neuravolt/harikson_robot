@@ -10,7 +10,7 @@
   /* The robot's own light colours */
   --waiting: #2b2760;
   --listening: #1b4fd6;
-  --speaking: #0b6b48;
+  --speaking: #5a2fc2;
   --micoff: #9a2424;
 }
 * { box-sizing: border-box; min-width: 0; }
@@ -48,7 +48,7 @@ a { color: var(--link); }
 .top a { color: #fff; text-decoration: none; padding: 10px 0; }
 .top a:hover { text-decoration: underline; text-underline-offset: 5px; }
 .name svg { display: block; height: 28px; }
-.name .light { fill: #6f9bff; transition: fill .3s; } .name:hover .light { fill: #4dffb0; }
+.name .light { fill: #6f9bff; transition: fill .3s; } .name:hover .light { fill: #ffd75e; }
 .top nav { display: flex; align-items: center; gap: 4px 26px; padding-right: 14px; }
 .top .btn { min-height: 46px; padding: 6px 22px; }
 .site:is([data-at=hero], :not([data-at])) .top .btn { display: none; }
@@ -69,7 +69,7 @@ a { color: var(--link); }
 .bot svg { display: block; width: min(100%, 440px); height: auto; margin-top: 8px; }
 .led { fill: #ffffff59; }
 [data-state=listening] .led { fill: #7fb0ff; }
-[data-state=speaking] .led { fill: #4dffb0; animation: talk .5s infinite alternate; }
+[data-state=speaking] .led { fill: #cdb8ff; animation: talk .5s infinite alternate; }
 [data-state=speaking] .led:nth-child(even) { animation-delay: -.25s; }
 [data-state=micoff] .led { fill: #ff6b5e; }
 [data-state=speaking] .mouth { animation: chew .28s infinite alternate; transform-origin: 220px 176px; }
@@ -105,7 +105,7 @@ a { color: var(--link); }
 .phrases button { position: relative; background: none; border: 0; padding: 8px 0 10px; min-height: 48px; text-align: left; font: 600 clamp(22px, 2.4vw, 30px)/1.25 'Anek Latin', 'Anek Devanagari', sans-serif; color: #ffffffa6; cursor: pointer; transition: color .3s; }
 .phrases button:hover, .phrases [aria-pressed=true] { color: #fff; }
 /* The bar shows how long until the next one */
-.phrases button::after { content: ''; position: absolute; inset: auto 0 2px; height: 4px; border-radius: 4px; background: #4dffb0; transform: scaleX(0); transform-origin: left; }
+.phrases button::after { content: ''; position: absolute; inset: auto 0 2px; height: 4px; border-radius: 4px; background: #ffd75e; transform: scaleX(0); transform-origin: left; }
 .talk:has(.go) [aria-pressed=true]::after { animation: fill var(--hold, 3.6s) linear both; }
 .paused .phrases button::after { animation-play-state: paused; }
 @keyframes fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
@@ -127,7 +127,7 @@ a { color: var(--link); }
 .scenes .big, .scenes .huge, .scenes .mid { text-anchor: middle; font-weight: 700; }
 .scenes .big { font-size: 50px; } .scenes .huge { font-size: 72px; } .scenes .mid { font-size: 26px; }
 .rows circle { fill: none; stroke: #1b1942; stroke-width: 3; }
-.lamps circle { fill: #4dffb0; }
+.lamps circle { fill: #cdb8ff; }
 .go .on .ring { animation: ring .09s 26 alternate ease-in-out; transform-origin: 150px 200px; }
 .go .on .drop { animation: drop .8s cubic-bezier(.3, 1.4, .5, 1) .35s backwards; }
 .go .waves path { animation: hear .8s infinite; } .go .waves path:nth-child(2) { animation-delay: .15s; }
@@ -151,14 +151,14 @@ a { color: var(--link); }
 .hand { fill: none; stroke: #dfe1f5; stroke-width: 20; stroke-linecap: round; transform-origin: 54px 268px; animation: hello var(--t) ease-in-out infinite; }
 .hand.b { transform-origin: 566px 268px; animation-delay: calc(var(--t) / 2); }
 .lamp { fill: #7fb0ff; animation: glow var(--t) infinite; }
-.lamp.b { fill: #4dffb0; animation-name: glowb; }
+.lamp.b { fill: #cdb8ff; animation-name: glowb; }
 @keyframes hello { 0%, 18%, 100% { transform: none; } 3%, 9%, 15% { transform: rotate(16deg); } 6%, 12% { transform: rotate(-10deg); } }
 @keyframes talk1 { 0%, 96%, 100% { opacity: 0; transform: scale(.6); } 3%, 90% { opacity: 1; transform: none; } }
 @keyframes talk2 { 0%, 48%, 96%, 100% { opacity: 0; transform: scale(.6); } 53%, 90% { opacity: 1; transform: none; } }
 @keyframes send { 0%, 12% { offset-distance: 0%; opacity: 0; } 15% { opacity: 1; } 38% { offset-distance: 100%; opacity: 1; } 41%, 100% { offset-distance: 100%; opacity: 0; } }
 @keyframes back { 0%, 60% { offset-distance: 100%; opacity: 0; } 63% { opacity: 1; } 84% { offset-distance: 0%; opacity: 1; } 87%, 100% { offset-distance: 0%; opacity: 0; } }
 @keyframes glow { 0%, 14%, 85%, 94% { fill: #7fb0ff; } 20%, 80%, 100% { fill: #4a4686; } }
-@keyframes glowb { 0%, 36% { fill: #4a4686; } 41%, 64% { fill: #4dffb0; } 72%, 100% { fill: #4a4686; } }
+@keyframes glowb { 0%, 36% { fill: #4a4686; } 41%, 64% { fill: #cdb8ff; } 72%, 100% { fill: #4a4686; } }
 
 /* The mic switch really slides here too */
 .mic { display: inline-flex; flex-direction: column; align-items: center; gap: 12px 24px; flex-wrap: wrap; cursor: pointer; font-size: 24px; font-weight: 600; }
