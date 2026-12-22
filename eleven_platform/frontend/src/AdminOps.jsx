@@ -177,6 +177,36 @@ export function AdminAudit({ req, notify }) {
   )
 }
 
+// ---------- "Buy now" queue from the website ----------
+export function AdminLeads({ req, notify }) {
+  const [d, load, setD] = useLoad(req, notify, '/api/admin/leads')
+  const act = async (id, method, body) => { try { setD(await req(`/api/admin/leads/${id}`, { method, ...(body && { body: JSON.stringify(body) }) })) } catch (e) { notify(e.message) } }
+  const rows = d?.leads || []
+  const csv = () => {
+    // A leading ' stops Excel from running a name such as "=1+1" as a formula
+    const cell = v => `"${String(v).replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""')}"`
+    const text = [['Place', 'Name', 'Phone', 'City', 'Status', 'Joined'], ...rows.map((r, i) => [i + 1, r.name, r.phone, r.city, r.status, when(r.created_at)])].map(r => r.map(cell).join(',')).join('\r\n')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob(['\ufeff' + text], { type: 'text/csv' })); a.download = 'harikson-buyers.csv'; a.click(); URL.revokeObjectURL(a.href)
+  }
+  return (
+    <div className="card">
+      <div className="card-title"><h3>Buy now queue</h3><div className="row"><button className="btn ghost" onClick={load}>Refresh</button><button className="btn" disabled={!rows.length} onClick={csv}>Download CSV</button></div></div>
+      <p className="muted">People who pressed Buy now on the website. {rows.filter(r => r.status === 'new').length} waiting for a call.</p>
+      {d && !rows.length && <p>Nobody in the queue yet.</p>}
+      {rows.length > 0 && <div style={{ overflowX: 'auto' }}><table className="admin-table">
+        <thead><tr><th>Place</th><th>Name</th><th>Phone</th><th>City</th><th>Joined</th><th>Status</th><th></th></tr></thead>
+        <tbody>{rows.map((r, i) => (
+          <tr key={r.id}><td>{i + 1}</td><td>{r.name}</td><td><a href={`tel:+91${r.phone}`}>{r.phone}</a> <a href={`https://wa.me/91${r.phone}`} target="_blank" rel="noreferrer">WhatsApp</a></td><td>{r.city || '—'}</td><td>{when(r.created_at)}</td>
+            <td><select aria-label={`Status of ${r.name}`} value={r.status} onChange={e => act(r.id, 'PUT', { status: e.target.value })}>
+              {[['new', 'New'], ['contacted', 'Contacted'], ['sold', 'Bought'], ['no', 'Not interested']].map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></td>
+            <td><button className="btn danger" onClick={() => confirm(`Delete ${r.name}'s details? This cannot be undone.`) && act(r.id, 'DELETE')}>Delete</button></td></tr>
+        ))}</tbody>
+      </table></div>}
+    </div>
+  )
+}
+
 // ---------- How an update is going ----------
 export function Rollout({ req, notify, r, reload }) {
   const [pct, setPct] = useState(r.rollout)

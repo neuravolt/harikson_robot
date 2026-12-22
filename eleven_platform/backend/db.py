@@ -253,6 +253,16 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_ticket_messages ON ticket_messages(ticket_id);
 
+            -- "Buy now" on the website: people to call when robots are ready. Oldest first
+            CREATE TABLE IF NOT EXISTS leads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL UNIQUE,              -- 10 digits, India
+                name TEXT NOT NULL,
+                city TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'new',      -- new | contacted | sold | no
+                created_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS announcements (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL,                      -- news | maintenance | incident
@@ -2069,6 +2079,30 @@ def save_announcement(aid: int, kind: str, title: str, text: str, active: bool) 
                                        (kind, title, text, int(active), now, aid)).rowcount else 0
         return conn.execute("INSERT INTO announcements (kind, title, text, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                             (kind, title, text, int(active), now, now)).lastrowid
+
+
+# ---------- Buy now queue ----------
+def add_lead(name: str, phone: str, city: str) -> tuple[int, bool]:
+    """(place in the queue, is new). The same phone keeps its first place and details."""
+    with get_conn() as conn:
+        new = conn.execute("INSERT OR IGNORE INTO leads (phone, name, city, created_at) VALUES (?, ?, ?, ?)",
+                           (phone, name, city, int(time.time()))).rowcount == 1
+        return conn.execute("SELECT COUNT(*) FROM leads WHERE id <= (SELECT id FROM leads WHERE phone = ?)", (phone,)).fetchone()[0], new
+
+
+def leads() -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY id")]
+
+
+def set_lead(lead_id: int, status: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("UPDATE leads SET status = ? WHERE id = ?", (status, lead_id)).rowcount == 1
+
+
+def delete_lead(lead_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM leads WHERE id = ?", (lead_id,)).rowcount == 1
 
 
 # ---------- Phone notifications ----------

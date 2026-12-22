@@ -16,32 +16,22 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Anek+Devanagari:wght@400;600&family=Anek+Latin:wdth,wght@75..125,400..700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/src/site.css" />
+    <script>if (!matchMedia('(prefers-reduced-motion: reduce)').matches) document.documentElement.classList.add('move')</script>
   </head>
-  <body>
+  <body class="site">
     <a class="skip" href="#say">Skip to content</a>
+    <header class="top">
+      <a class="name" href="#hero">Harikson</a>
+      <nav aria-label="Main"><a class="wide" href="#say">What it does</a><a class="wide" href="#family">Family</a><a class="wide" href="#private">Privacy</a><a href="/app/">Sign in</a><button class="btn" type="button" data-buy>Buy now</button></nav>
+    </header>
     <div class="hero" id="hero" data-state="listening">
-      <header class="top">
-        <b>Harikson</b>
-        <nav aria-label="Main"><a href="#say">What it does</a><a href="#private">Privacy</a><a href="#ask">Questions</a><a class="btn" href="/app/">Sign in</a></nav>
-      </header>
       <div class="first">
         <div class="say">
-          <h1>A robot that talks, remembers and calls your family</h1>
-          <p>Say “Harikson” and ask. It answers in English or Hindi, looks after your alarms and lists, and connects you to the people you care about.</p>
-          <div class="act"><a class="btn" href="/app/">Open the app</a><span>Robot launching soon</span></div>
-          <fieldset>
-            <legend>Its light shows what it’s doing. Try it:</legend>
-            <div class="states">
-              <input type="radio" name="st" id="s1" value="waiting" /><label for="s1">Waiting</label>
-              <input type="radio" name="st" id="s2" value="listening" checked /><label for="s2">Listening</label>
-              <input type="radio" name="st" id="s3" value="speaking" /><label for="s3">Speaking</label>
-              <input type="radio" name="st" id="s4" value="micoff" /><label for="s4">Mic off</label>
-              <button class="demo" id="demo" type="button">Pause the demo</button>
-            </div>
-          </fieldset>
+          <h1>A robot that <span class="w">talks,</span> <span class="w">remembers</span> and <span class="w">calls your family</span></h1>
+          <div class="act"><button class="btn" type="button" data-buy>Buy now</button><button class="pause" type="button" data-pause aria-label="Pause the animations"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="p1" d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/><path class="p2" d="M8 5l11 7-11 7z" fill="currentColor"/></svg></button></div>
         </div>
         <div class="bot">
-          <div class="bubble" id="bubble">You: “Harikson, wake me up at 6:30.”</div>
+          <div class="bubble" id="bubble"><span><b>You:</b>Harikson, wake me up at 6:30</span></div>
           <svg viewBox="0 0 440 470" role="img" aria-label="Drawing of the Harikson robot with a ring of eight lights on its chest">
             <ellipse cx="238" cy="458" rx="190" ry="14" fill="#0000003d"/>
             <g class="body"><path d="M118 262q-34 8-36 52v34q0 14 14 14t14-14v-30q0-14 16-20z" fill="#cfd3ee"/>
@@ -66,149 +56,251 @@
         </div>
       </div>
     </div>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <symbol id="mini" viewBox="0 0 200 230">
+        <rect x="20" y="10" width="160" height="108" rx="38" fill="#fff"/><rect x="38" y="30" width="124" height="68" rx="24" fill="#1b1942"/>
+        <circle cx="76" cy="62" r="11" fill="#fff"/><circle cx="124" cy="62" r="11" fill="#fff"/><rect x="88" y="80" width="24" height="7" rx="3.5" fill="#fff"/>
+        <path d="M48 126h104a18 18 0 0 1 18 18v80H30v-80a18 18 0 0 1 18-18z" fill="#fff"/><circle cx="100" cy="172" r="30" fill="#1b1942"/>
+      </symbol>
+    </svg>
     <main>
       <section class="band" id="say">
         <div class="talk">
-          <div><h2>Things you can say</h2><p>Start with “Harikson”, then speak normally. There are no fixed commands to learn.</p></div>
-          <dl class="lines">
-          <div><dt>Wake me up at 6:30 every day</dt><dd>Sets a daily alarm. It rings even when the Wi-Fi is down.</dd></div>
-          <div><dt>Remind me to take medicine at 9 pm</dt><dd>Speaks the reminder aloud at 9.</dd></div>
-          <div><dt>Add milk to my shopping list</dt><dd>It’s on the list in your phone too.</dd></div>
-          <div><dt>Remember that Priya’s birthday is 4 March</dt><dd>Keeps the fact until you ask it to forget.</dd></div>
-          <div><dt>Call the kitchen robot</dt><dd>Starts a live call between your two robots.</dd></div>
-          <div><dt>Any messages?</dt><dd>Tells you who wrote, what they said and what is urgent.</dd></div>
-          <div><dt lang="hi">आज मौसम कैसा है?</dt><dd>Pick a Hindi voice, and it listens and answers in Hindi.</dd></div>
-          </dl>
+          <div>
+            <h2 class="rise">Just say it</h2>
+            <div class="phrases" id="phrases">
+              <button type="button" data-does="Rings even when the Wi-Fi is down">Wake me up at 6:30</button>
+              <button type="button" data-does="It’s on your phone too">Add milk to my list</button>
+              <button type="button" data-does="Your two robots are talking">Call the kitchen robot</button>
+              <button type="button" data-does="Remembered until you say forget">Priya’s birthday is 4 March</button>
+              <button type="button" data-does="It speaks Hindi too" lang="hi">आज मौसम कैसा है?</button>
+            </div>
+          </div>
+          <div class="stage" id="stage">
+            <div class="bubble" id="said"><span><b>You:</b>Wake me up at 6:30</span></div>
+            <div class="scenes" id="scenes" aria-hidden="true">
+              <svg class="s-alarm on" viewBox="0 0 300 220"><g class="ring"><circle cx="88" cy="46" r="24" fill="#4dffb0"/><circle cx="212" cy="46" r="24" fill="#4dffb0"/><path d="M96 186l-16 22M204 186l16 22" stroke="#fff" stroke-width="12" stroke-linecap="round"/><circle cx="150" cy="118" r="84" fill="#fff"/><text x="150" y="136" class="big">6:30</text></g></svg>
+              <svg class="s-list" viewBox="0 0 300 220"><rect x="60" y="14" width="180" height="196" rx="18" fill="#fff"/><g class="rows"><circle cx="90" cy="56" r="9"/><text x="112" y="64">Rice</text><circle cx="90" cy="104" r="9"/><text x="112" y="112">Tea</text><g class="drop"><rect x="72" y="130" width="156" height="46" rx="12" fill="#4dffb0"/><circle cx="90" cy="153" r="9"/><text x="112" y="161">Milk</text></g></g></svg>
+              <svg class="s-call" viewBox="0 0 300 220"><use href="#mini" x="0" y="50" width="120" height="138"/><use href="#mini" x="180" y="50" width="120" height="138"/><g class="lamps"><circle cx="60" cy="153" r="11"/><circle cx="240" cy="153" r="11"/></g><g class="waves" fill="none" stroke="#4dffb0" stroke-width="7" stroke-linecap="round"><path d="M130 96q12 14 0 28"/><path d="M146 84q20 26 0 52"/><path d="M164 96q12 14 0 28"/></g></svg>
+              <svg class="s-date" viewBox="0 0 300 220"><g class="flip"><rect x="70" y="20" width="160" height="180" rx="18" fill="#fff"/><path d="M70 66V38a18 18 0 0 1 18-18h124a18 18 0 0 1 18 18v28z" fill="#4dffb0"/><text x="150" y="53" class="mid">March</text><text x="150" y="136" class="huge">4</text><text x="150" y="178" class="mid">Priya</text></g></svg>
+              <svg class="s-sun" viewBox="0 0 300 220"><g class="rays" stroke="#ffd75e" stroke-width="12" stroke-linecap="round"><path d="M150 14v22M150 184v22M54 110h22M224 110h22M82 42l16 16M202 162l16 16M82 178l16-16M202 58l16-16"/></g><circle cx="150" cy="110" r="58" fill="#ffd75e"/><text x="150" y="124" class="big">25°</text></svg>
+            </div>
+            <svg class="ear" viewBox="0 0 300 220" aria-hidden="true"><circle style="--i:0" cx="150.0" cy="48.0" r="12"/><circle style="--i:1" cx="193.8" cy="66.2" r="12"/><circle style="--i:2" cx="212.0" cy="110.0" r="12"/><circle style="--i:3" cx="193.8" cy="153.8" r="12"/><circle style="--i:4" cx="150.0" cy="172.0" r="12"/><circle style="--i:5" cx="106.2" cy="153.8" r="12"/><circle style="--i:6" cx="88.0" cy="110.0" r="12"/><circle style="--i:7" cx="106.2" cy="66.2" r="12"/></svg>
+            <p id="does">Rings even when the Wi-Fi is down</p>
+            <button class="pause" type="button" data-pause aria-label="Pause the animations"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="p1" d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/><path class="p2" d="M8 5l11 7-11 7z" fill="currentColor"/></svg></button>
+          </div>
         </div>
       </section>
-      <section class="band family">
+      <section class="band family" id="family">
         <div>
-          <h2>For families who live in different cities</h2>
-          <figure class="homes">
-            <svg viewBox="0 0 1000 300" role="img" aria-label="A voice message travels from a robot in Kolkata to a robot in Delhi">
-              <path class="wire" d="M190 150 C 380 10, 620 10, 810 150"/>
-              <g id="home1"><rect x="135" y="150" width="110" height="66" rx="24" fill="#1b4fd6"/><rect x="150" y="164" width="80" height="38" rx="14" fill="#1b1942"/><circle cx="174" cy="183" r="7" fill="#fff"/><circle cx="206" cy="183" r="7" fill="#fff"/><path d="M148 224h84a12 12 0 0 1 12 12v30H136v-30a12 12 0 0 1 12-12z" fill="#1b4fd6"/><circle class="lamp" cx="190" cy="246" r="13"/></g>
-              <g><rect x="755" y="150" width="110" height="66" rx="24" fill="#0b6b48"/><rect x="770" y="164" width="80" height="38" rx="14" fill="#1b1942"/><circle cx="794" cy="183" r="7" fill="#fff"/><circle cx="826" cy="183" r="7" fill="#fff"/><path d="M768 224h84a12 12 0 0 1 12 12v30H756v-30a12 12 0 0 1 12-12z" fill="#0b6b48"/><circle class="lamp b" cx="810" cy="246" r="13"/></g>
-              <g class="note"><rect x="-34" y="-22" width="68" height="44" rx="16" fill="var(--ink)"/><path d="M-16-6v12M-6-12v24M4-7v14M14-10v20" stroke="var(--bg)" stroke-width="4" stroke-linecap="round"/></g>
-              <text x="190" y="294">Kolkata</text><text x="810" y="294">Delhi</text>
-            </svg>
-          </figure>
-          <div class="trio">
-            <div><h3>Call from the table</h3><p>Ring one person, or the whole family circle. If nobody picks up, the robot takes a message.</p></div>
-            <div><h3>Send your real voice</h3><p>Record a message and it plays on their robot, in your own voice, when they’re ready to hear it.</p></div>
-            <div><h3>Keep memories together</h3><p>Share photos, voices and dates in a circle. Then ask the robot to tell your family’s story.</p></div>
-          </div>
+          <h2 class="rise">Two cities, one family</h2>
+          <svg class="homes" viewBox="0 0 620 400" role="img" aria-label="Maa’s robot in Kolkata sends a voice message to Priya’s robot in Delhi, and Priya’s robot sends one back">
+            <path class="wire" d="M196 262 C 260 190, 360 190, 424 262"/>
+            <g class="side left">
+              <g class="ask"><path d="M34 6h172a24 24 0 0 1 24 24v34a24 24 0 0 1-24 24h-82l-20 20v-20H34a24 24 0 0 1-24-24V30A24 24 0 0 1 34 6z"/><text x="120" y="58" lang="hi">खाना खाया?</text></g>
+              <path class="hand" d="M54 268Q18 262 12 218"/><use href="#mini" x="35" y="124" width="170" height="196"/><circle class="lamp" cx="120" cy="270.6" r="15"/>
+              <text x="120" y="362">Maa, Kolkata</text>
+            </g>
+            <g class="side right">
+              <g class="reply"><path d="M414 6h172a24 24 0 0 1 24 24v34a24 24 0 0 1-24 24h-70v20l-20-20h-82a24 24 0 0 1-24-24V30a24 24 0 0 1 24-24z"/><text x="500" y="58" lang="hi">हाँ माँ!</text></g>
+              <path class="hand b" d="M566 268q36-6 42-50"/><use href="#mini" x="415" y="124" width="170" height="196"/><circle class="lamp b" cx="500" cy="270.6" r="15"/>
+              <text x="500" y="362">Priya, Delhi</text>
+            </g>
+            <g class="note"><rect x="-40" y="-26" width="80" height="52" rx="20" fill="#7fb0ff"/><path d="M-20-8v16M-7-16v32M7-10v20M20-14v28" stroke="#1b1942" stroke-width="5" stroke-linecap="round"/></g>
+            <g class="note back"><rect x="-40" y="-26" width="80" height="52" rx="20" fill="#4dffb0"/><path d="M-20-8v16M-7-16v32M7-10v20M20-14v28" stroke="#1b1942" stroke-width="5" stroke-linecap="round"/></g>
+          </svg>
         </div>
       </section>
       <section class="band private" id="private">
         <div>
-          <div><h2>A switch that cuts the microphone’s power</h2><p>Slide it off and the light turns red. The app can’t turn the microphone back on, and neither can your voice.</p>
-            <label class="mic"><input type="checkbox" role="switch" id="mic" /><span class="on">Mic is on. Slide it off.</span><span class="off">Mic is off. Nobody can hear you.</span></label></div>
-          <ul>
-            <li>It waits for its name, or a press of its button, before it sends what you say to the server.</li>
-            <li>You can read, change and delete what it remembers about you.</li>
-            <li>Each family member can keep a private memory of their own.</li>
-            <li>Download all your data or delete your account from the app.</li>
-            <li><a href="/privacy/">Read what we store and who processes it</a></li>
-          </ul>
+          <h2 class="rise">Slide it. The microphone loses power.</h2>
+          <label class="mic"><input type="checkbox" role="switch" id="mic" aria-label="Microphone off" /><span class="on">Mic is on</span><span class="off">Nobody can hear you</span></label>
         </div>
       </section>
       <section class="band" id="setup">
         <div>
-          <h2>Set it up in three steps</h2>
+          <h2 class="rise">Ready in three steps</h2>
           <ol class="steps">
-            <li><h3>Put it on your Wi-Fi</h3><p>Plug it in, then join the network called Harikson on your phone and choose your home Wi-Fi.</p></li>
-            <li><h3>Make your account</h3><p>Scan the sticker on the box. It opens the app with your robot’s ID filled in.</p></li>
-            <li><h3>Type the code it speaks</h3><p>The robot reads out six digits. Enter them and it’s yours.</p></li>
+            <li><svg viewBox="0 0 150 150" aria-hidden="true"><rect x="41" y="6" width="68" height="138" rx="14" fill="#fff"/><g class="wifi" fill="none" stroke="#1b4fd6" stroke-width="7" stroke-linecap="round"><path d="M66 87q9-8 18 0"/><path d="M59 73q16-14 32 0"/><path d="M53 58q22-19 44 0"/></g><circle cx="75" cy="99" r="5" fill="#1b4fd6"/></svg><h3>Join Wi-Fi</h3></li>
+            <li><svg viewBox="25 0 150 150" aria-hidden="true"><rect x="40" y="15" width="120" height="120" rx="16" fill="#fff"/><g fill="#1b1942"><path d="M58 33h30v30H58zM112 33h30v30h-30zM58 87h30v30H58z"/><path d="M98 33h8v18h-8zM98 60h8v14h-8zM112 74h12v12h-12zM130 74h12v26h-12zM98 82h8v35h-8zM112 98h12v19h-12zM130 108h12v9h-12zM58 71h20v8H58z"/></g><g fill="#fff"><path d="M67 42h12v12H67zM121 42h12v12h-12zM67 96h12v12H67z"/></g><rect class="scan" x="28" y="70" width="144" height="8" rx="4" fill="#4dffb0"/></svg><h3>Scan the sticker</h3></li>
+            <li><svg viewBox="0 0 150 150" aria-hidden="true"><path d="M20 30h110a18 18 0 0 1 18 18v46a18 18 0 0 1-18 18H50l-24 26v-26h-6a18 18 0 0 1-18-18V48a18 18 0 0 1 18-18z" fill="#fff"/><g class="code"><text x="20" y="82">4</text><text x="42" y="82">8</text><text x="64" y="82">2</text><text x="86" y="82">9</text><text x="108" y="82">1</text><text x="130" y="82">5</text></g></svg><h3>Type its code</h3></li>
           </ol>
         </div>
       </section>
-      <section class="band ask" id="ask">
-        <div>
-          <h2>Questions</h2>
-        <details><summary>When can I buy one, and what will it cost?</summary><p>It isn’t on sale yet, and the price hasn’t been decided. It will be announced on this page.</p></details>
-        <details><summary>Does it work without the internet?</summary><p>Alarms and timers that are already set still ring. Talking, messages and calls need Wi-Fi.</p></details>
-        <details><summary>Do I need a phone?</summary><p>You need a phone or computer once, to put the robot on your Wi-Fi and pair it. After that you can use your voice.</p></details>
-        <details><summary>Which languages does it speak?</summary><p>English and Hindi. You choose the voice in the app, and can change it any time.</p></details>
-        <details><summary>Can it switch my lights and fans on and off?</summary><p>Not yet.</p></details>
-        <details><summary>What if my robot is lost or stolen?</summary><p>Mark it as lost in the app. It goes offline and can’t be paired by anyone else until you unmark it.</p></details>
-        </div>
-      </section>
-      <section class="band close">
-        <div><div><h2>Already have a robot?</h2><p>Sign in to pair it, set alarms and add your family. Help is inside the app.</p></div><a class="btn" href="/app/">Open the app</a></div>
-      </section>
     </main>
-    <footer><span>Harikson by Neuravolt Technology</span><nav aria-label="Footer"><a href="/app/">App</a><a href="/privacy/">Privacy</a></nav></footer>
+    <footer class="band end" id="end">
+      <div>
+        <div class="home"><h2 class="rise">Bring Harikson home</h2><button class="btn" type="button" data-buy>Buy now</button></div>
+        <div class="who">
+          <div>
+            <p>Powered by <a href="https://neuravolt.in/">Neuravolt Technology</a></p>
+            <address>House No 2, Sai Dham Colony, DD Nagar, Gwalior, Madhya Pradesh 474005</address>
+          </div>
+          <div>
+            <p class="reach"><a href="mailto:info@neuravolt.in">info@neuravolt.in</a><a href="tel:+919202243725">+91 92022 43725</a></p>
+            <p class="social">
+              <a href="https://wa.me/919202243725" aria-label="WhatsApp"><svg viewBox="0 0 24 24"><path d="M3.500 20.500l1.300-4.300A8.700 8.700 0 1 1 8 19.300z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 7.800c-1.200 1-.8 2.900.9 4.800s3.900 2.900 5.200 1.700c.5-.5.400-1-.1-1.300l-1.300-.7c-.4-.2-.7 0-1 .4-.900-.3-1.800-1.200-2.200-2.200.400-.300.500-.6.4-1l-.6-1.400c-.2-.5-.8-.700-1.300-.3z" fill="currentColor"/></svg></a>
+              <a href="https://www.instagram.com/we.neuravolt" aria-label="Instagram"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5.500"/><circle cx="12" cy="12" r="4.200"/><circle cx="17" cy="7" r=".6" fill="currentColor"/></svg></a>
+              <a href="https://www.linkedin.com/company/neuravolt-technology/" aria-label="LinkedIn"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 11v6M12 17v-6M12 13.500c0-3 4.500-3 4.500 0V17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="8" cy="7.800" r="1.300" fill="currentColor"/></svg></a>
+              <a href="https://github.com/neuravolt-technologies" aria-label="GitHub"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 .297c-6.630 0-12 5.373-12 12 0 5.303 3.438 9.800 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.040-.015-2.040-3.338.724-4.042-1.610-4.042-1.610C4.422 18.070 3.633 17.700 3.633 17.700c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.070 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.930 0-1.310.465-2.380 1.235-3.220-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.300 1.230.96-.267 1.980-.399 3-.405 1.020.006 2.040.138 3 .405 2.280-1.552 3.285-1.230 3.285-1.230.645 1.653.24 2.873.12 3.176.765.840 1.230 1.910 1.230 3.220 0 4.610-2.805 5.625-5.475 5.920.42.36.81 1.096.81 2.220 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a>
+            </p>
+          </div>
+        </div>
+        <p class="legal"><span>© 2026 Neuravolt Technology</span><a href="/privacy/">Privacy</a></p>
+      </div>
+      <div class="word" aria-hidden="true">Harikson</div>
+    </footer>
+
+    <dialog id="buy" aria-labelledby="buyh">
+      <button class="x" type="button" id="buyx" aria-label="Close">×</button>
+      <form id="buyf">
+        <h2 id="buyh">Get your Harikson</h2>
+        <p>Robots aren’t shipping yet. Join the queue and we’ll tell you the price when it’s your turn. You pay nothing now.</p>
+        <label>Your name<input name="name" autocomplete="name" required minlength="2" maxlength="60" /></label>
+        <label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required maxlength="20" placeholder="10 digits" /></label>
+        <label>City (optional)<input name="city" autocomplete="address-level2" maxlength="60" /></label>
+        <input class="trap" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" />
+        <p class="err" id="buye" role="alert"></p>
+        <button class="btn">Join the queue</button>
+        <small>We use your number only to contact you about Harikson. <a href="/privacy/">Privacy</a></small>
+      </form>
+      <div id="buyok" tabindex="-1" hidden>
+        <svg viewBox="0 0 200 230" aria-hidden="true"><use href="#mini"/><circle class="lamp b" cx="100" cy="172" r="17"/></svg>
+        <h2>You’re number <span id="place"></span> in the queue</h2>
+        <p>We’ll contact you soon on <b id="onphone"></b>.</p>
+      </div>
+    </dialog>
     <script>
       {
         const $ = id => document.getElementById(id)
-        const hero = $('hero'), bubble = $('bubble'), demo = $('demo'), look = $('look')
+        const root = document.documentElement, hero = $('hero'), bubble = $('bubble'), look = $('look')
         const calm = matchMedia('(prefers-reduced-motion: reduce)').matches
-        const colour = { waiting: '--waiting', listening: '--listening', speaking: '--speaking', micoff: '--micoff' }
-        const say = {
-          waiting: ['', 'Quiet until you say “Harikson”.'],
-          listening: ['You', 'Harikson, wake me up at 6:30'],
-          speaking: ['Harikson', 'Done. I’ll wake you at 6:30.'],
-          micoff: ['', 'The microphone has no power. Nobody can hear you.'],
-        }
         const talks = [
           ['Harikson, wake me up at 6:30', 'Done. I’ll wake you at 6:30.'],
           ['Harikson, any messages?', 'One from Priya. She lands at 8 tonight.'],
           ['Harikson, आज मौसम कैसा है?', 'आज धूप रहेगी, पच्चीस डिग्री।'],
         ]
-        let run = 0
+        const words = [...document.querySelectorAll('h1 .w')]
+        const intro = [['speaking', ['Harikson', 'Hello! नमस्ते!']], ['waiting', ['Harikson', 'Priya’s birthday is 4 March.']], ['listening', ['Harikson', 'Calling Maa…']]]
         const wait = ms => new Promise(r => setTimeout(r, ms))
+        let paused = calm
 
         function show(state) {
-          const c = `var(${colour[state]})`
           if (hero.dataset.state === state) return
           const h = hero.getBoundingClientRect(), l = document.querySelector('.led').parentNode.getBoundingClientRect()
           hero.style.setProperty('--x', `${l.x + l.width / 2 - h.x}px`)
           hero.style.setProperty('--y', `${l.y + l.height / 2 - h.y}px`)
           hero.style.setProperty('--was', hero.style.getPropertyValue('--now') || 'var(--listening)')
-          hero.style.setProperty('--now', c)
+          hero.style.setProperty('--now', `var(--${state})`)
           hero.dataset.state = state
           hero.classList.remove('spread'); void hero.offsetWidth; hero.classList.add('spread')
-          document.querySelector(`.states [value=${state}]`).checked = true
         }
 
-        // Types the words, one run at a time: a newer run stops the older one
-        async function type([who, text], id) {
-          const span = document.createElement('span'), b = document.createElement('b')
-          b.textContent = who ? who + ':' : ''
-          span.append(...(who ? [b] : []), '')
-          bubble.replaceChildren(span)
-          const t = document.createTextNode(''); span.append(t, document.createElement('i'))
-          for (const ch of calm ? [text] : text.match(/\p{L}\p{M}*|[^]/gu)) { if (id !== run) return; t.data += ch; await wait(34) }
+        // Types the words into a speech bubble; stops when live() says a newer run took over
+        async function type(box, [who, text], live) {
+          const span = document.createElement('span'), b = document.createElement('b'), t = document.createTextNode('')
+          b.textContent = who + ':'
+          span.append(b, t, document.createElement('i')); box.replaceChildren(span)
+          for (const ch of calm ? [text] : text.match(/\p{L}\p{M}*|[^]/gu)) { if (!live()) return; t.data += ch; await wait(34) }
           span.lastChild.remove()
         }
 
-        const seen = () => !document.hidden && hero.getBoundingClientRect().bottom > 120
-        async function play() {
-          const id = ++run
-          demo.textContent = 'Pause the demo'
-          for (let n = 0; id === run; n++) {
-            while (id === run && !seen()) await wait(400)
+        // Runs fn while el is on screen; el.seen says whether it is
+        const watch = (el, at) => new IntersectionObserver(([e]) => { el.seen = e.isIntersecting }, { threshold: at }).observe(el)
+        const ready = async (el, live = () => true) => { while (live() && (paused || document.hidden || !el.seen)) await wait(250) }
+
+        // First screen: the headline's three words arrive as the robot does each one, then it chats
+        async function chat() {
+          const on = () => true
+          for (const [n, [state, line]] of intro.entries()) { await ready(hero); words[n].classList.add('in'); show(state); await type(bubble, line, on); await wait(1000) }
+          for (let n = 0; ; n++) {
             const [q, a] = talks[n % talks.length]
-            show('listening'); await type(['You', q], id); await wait(900)
-            if (id !== run) return
-            show('speaking'); await type(['Harikson', a], id); await wait(2600)
-            if (id !== run) return
-            show('waiting'); await type(say.waiting, id); await wait(1700)
+            await ready(hero); show('listening'); await type(bubble, ['You', q], on); await wait(800)
+            await ready(hero); show('speaking'); await type(bubble, ['Harikson', a], on); await wait(2600)
           }
         }
-        function stop() { run++; demo.textContent = 'Play the demo' }
 
-        demo.addEventListener('click', () => demo.textContent.startsWith('Pause') ? stop() : play())
-        document.querySelectorAll('.states input').forEach(i => i.addEventListener('change', () => { stop(); show(i.value); type(say[i.value], run) }))
+        // Phrases: said, done, next. A tap or swipe jumps to one, then it carries on by itself
+        const stage = $('stage'), does = $('does'), pics = [...$('scenes').children], keys = [...$('phrases').children]
+        let turn = 0, at = 0
+        async function reel(n, tapped) {
+          const id = ++turn, live = () => id === turn
+          for (; ; n++, tapped = false) {
+            if (!tapped) await ready(stage, live)
+            if (!live()) return
+            at = (n + keys.length) % keys.length
+            const b = keys[at]
+            keys.forEach(k => k.setAttribute('aria-pressed', k === b))
+            does.setAttribute('aria-live', tapped ? 'polite' : 'off')
+            stage.classList.remove('go'); pics.forEach(p => { p.classList.toggle('out', p.matches('.on')); p.classList.remove('on') })
+            await type($('said'), ['You', b.textContent], live)
+            await wait(calm ? 0 : 350)
+            if (!live()) return
+            pics[at].classList.remove('out'); pics[at].classList.add('on'); does.textContent = b.dataset.does
+            stage.style.setProperty('--hold', tapped ? '6s' : '3.6s'); stage.classList.add('go')
+            await wait(tapped ? 6000 : 3600)
+          }
+        }
+        keys.forEach((k, n) => k.addEventListener('click', () => reel(n, true)))
+        let from
+        stage.addEventListener('touchstart', e => { from = e.touches[0] }, { passive: true })
+        stage.addEventListener('touchend', e => {
+          const dx = e.changedTouches[0].clientX - from.clientX, dy = e.changedTouches[0].clientY - from.clientY
+          if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) reel(at + (dx < 0 ? 1 : -1), true)
+        }, { passive: true })
+
+        const pauses = document.querySelectorAll('[data-pause]')
+        const setPause = v => { paused = v; root.classList.toggle('paused', v); pauses.forEach(b => b.setAttribute('aria-label', v ? 'Play the animations' : 'Pause the animations')) }
+        pauses.forEach(b => { b.hidden = calm; b.addEventListener('click', () => setPause(!paused)) })
+        watch(hero, .3); watch(stage, .4)
+        if (!calm) { chat(); reel(0) }
+
+        // The page takes the colour of the robot's light, section by section
+        const ground = { hero: '#2b2760', say: '#2b2760', family: '#0b6b48', private: '#1b4fd6', setup: '#2b2760', end: '#100f26' }
+        const mic = $('mic'), theme = document.querySelector('meta[name=theme-color]')
+        const paint = () => {
+          const c = here === 'private' && mic.checked ? '#9a2424' : ground[here]
+          document.body.style.backgroundColor = c; document.body.dataset.at = here; theme.content = here === 'hero' ? '#1b4fd6' : c
+        }
+        let here = 'hero'
+        const mid = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { here = e.target.id; paint() } }), { rootMargin: '-55% 0px -45% 0px' })
+        Object.keys(ground).forEach(k => mid.observe($(k)))
+        mic.addEventListener('change', paint)
+
+        // Big headings rise word by word when you reach them
+        document.querySelectorAll('.rise').forEach(h => {
+          h.replaceChildren(...h.textContent.split(' ').flatMap((w, i) => {
+            const s = document.createElement('span'); s.textContent = w; s.className = 'w'; s.style.transitionDelay = `${i * 70}ms`
+            return i ? [' ', s] : [s]
+          }))
+          new IntersectionObserver(([e], o) => { if (e.isIntersecting) { o.disconnect(); h.querySelectorAll('.w').forEach(w => w.classList.add('in')) } }, { threshold: .4 }).observe(h)
+        })
+
         // Its eyes follow the pointer
         if (!calm) addEventListener('pointermove', e => {
           const r = look.ownerSVGElement.getBoundingClientRect()
           const dx = e.clientX - (r.x + r.width / 2), dy = e.clientY - (r.y + r.height * .24), d = Math.hypot(dx, dy) || 1, k = Math.min(1, d / 160) * 8
           look.style.transform = `translate(${dx / d * k}px, ${dy / d * k}px)`
         }, { passive: true })
-        $('s2').checked = true
-        calm ? stop() : play()
+
+        // Buy now: join the queue
+        const buy = $('buy'), form = $('buyf'), err = $('buye'), send = form.querySelector('.btn')
+        document.querySelectorAll('[data-buy]').forEach(b => b.addEventListener('click', () => buy.showModal()))
+        $('buyx').addEventListener('click', () => buy.close())
+        buy.addEventListener('mousedown', e => { if (e.target === buy) buy.close() })
+        form.addEventListener('submit', async e => {
+          e.preventDefault()
+          const body = Object.fromEntries(new FormData(form))
+          err.textContent = ''; send.disabled = true; send.textContent = 'Joining…'
+          try {
+            const res = await fetch('/api/leads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+            const d = await res.json().catch(() => ({}))
+            if (!res.ok) throw new Error(typeof d.detail === 'string' ? d.detail : 'Check your name and mobile number, then try again.')
+            $('place').textContent = d.place; $('onphone').textContent = body.phone
+            form.hidden = true; $('buyok').hidden = false; $('buyok').focus()
+          } catch (x) { err.textContent = x instanceof TypeError ? 'No connection. Check your internet and try again.' : x.message }
+          send.disabled = false; send.textContent = 'Join the queue'
+        })
       }
     </script>
   </body>

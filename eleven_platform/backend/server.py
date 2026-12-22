@@ -3961,6 +3961,62 @@ async def api_admin_announce(body: AnnounceBody, _: dict = Depends(require_admin
     return {"announcements": db.announcements(active_only=False)}
 
 
+class LeadBody(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    phone: str = Field(max_length=20)
+    city: str = Field("", max_length=60)
+    website: str = Field("", max_length=200)  # hidden on the page: only bots fill it
+
+
+LEAD_TIMES: dict[str, list[float]] = {}  # "Buy now" forms sent, by IP
+
+
+@app.post("/api/leads")
+async def api_lead(body: LeadBody, request: Request):
+    """Website "Buy now": join the queue. No sign-in, at most 20 an hour from one IP (mobile networks share them)."""
+    phone = re.sub(r"^(?:\+?91|0)(?=\d{10}$)", "", re.sub(r"[\s()-]", "", body.phone))
+    if not re.fullmatch(r"[6-9]\d{9}", phone):
+        raise HTTPException(status_code=400, detail="Enter a 10-digit Indian mobile number")
+    if len(body.name.strip()) < 2:
+        raise HTTPException(status_code=400, detail="Enter your name")
+    ip, now = caller_ip(request), time.time()
+    for k in [k for k, v in LEAD_TIMES.items() if v[-1] < now - 3600]:
+        del LEAD_TIMES[k]
+    sent = [t for t in LEAD_TIMES.get(ip, []) if t > now - 3600]
+    if len(sent) >= 20:
+        raise HTTPException(status_code=429, detail="Too many tries. Please try again in an hour.")
+    LEAD_TIMES[ip] = sent + [now]
+    if body.website:
+        return {"place": 1}
+    place, new = await asyncio.to_thread(db.add_lead, body.name.strip(), phone, body.city.strip())
+    if new:
+        asyncio.create_task(asyncio.to_thread(push_admins, "New buyer in the queue", f"Number {place}. See Buyers in the admin panel."))
+    return {"place": place}
+
+
+class LeadStatusBody(BaseModel):
+    status: str = Field(pattern="^(new|contacted|sold|no)$")
+
+
+@app.get("/api/admin/leads")
+def api_admin_leads(_: dict = Depends(require_admin)):
+    return {"leads": db.leads()}
+
+
+@app.put("/api/admin/leads/{lead_id}")
+def api_admin_lead(lead_id: int, body: LeadStatusBody, _: dict = Depends(require_admin)):
+    if not db.set_lead(lead_id, body.status):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"leads": db.leads()}
+
+
+@app.delete("/api/admin/leads/{lead_id}")
+def api_admin_lead_delete(lead_id: int, _: dict = Depends(require_admin)):
+    if not db.delete_lead(lead_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"leads": db.leads()}
+
+
 @app.get("/api/admin/ai-usage")
 def api_admin_ai_usage(days: int = 30, _: dict = Depends(require_admin)):
     return usage.report(min(365, max(1, days)))

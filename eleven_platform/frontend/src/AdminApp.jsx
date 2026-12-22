@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react'
-import { AdminAudit, AdminBilling, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
+import { AdminLeads, AdminAudit, AdminBilling, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
 import { useTheme } from './theme.jsx'
 
-const TABS = [['overview', 'Overview'], ['support', 'Support'], ['robots', 'Robots'], ['people', 'Users & Money'], ['ai', 'AI'], ['log', 'Log']]
+const TABS = [['overview', 'Overview'], ['buyers', 'Buyers'], ['support', 'Support'], ['robots', 'Robots'], ['people', 'Users & Money'], ['ai', 'AI'], ['log', 'Log']]
 const when = ts => ts ? new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 
 // Super admin panel. Its login is separate from the customer app: it lasts 2 hours
@@ -112,6 +112,7 @@ export default function AdminApp() {
           <h1>{TABS.find(t => t[0] === tab)[1]}</h1>
           <button className="btn ghost admin-out" onClick={() => signOut()}>Sign Out</button>
         </div>
+        {tab === 'buyers' && <AdminLeads req={req} notify={notify} />}
         {tab === 'support' && <AdminDesk req={req} notify={notify} />}
         {tab === 'log' && <AdminAudit req={req} notify={notify} />}
         {tab === 'ai' && <AdminCost req={req} notify={notify} />}

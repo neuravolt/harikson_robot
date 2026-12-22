@@ -56,7 +56,7 @@ assert not c.get("/..%2f..%2fbackend%2feleven.db").content.startswith(b"SQLite f
 # Website at /, customer app at /app/, admin panel at /admin/ (needs the built frontend, as in CI)
 if os.path.isdir(server.FRONTEND_DIST):
     go = lambda p: c.get(p, follow_redirects=False)  # noqa: E731
-    assert "Open the app" in go("/").text and 'id="root"' in go("/app/").text and "Harikson admin" in go("/admin/").text
+    assert "Buy now" in go("/").text and 'id="root"' in go("/app/").text and "Harikson admin" in go("/admin/").text
     assert go("/privacy/").status_code == 200 and go("/nothing").status_code == 404
     assert go("/admin/").headers["x-frame-options"] == "DENY"
     assert go("/app?join=X").headers["location"] == "/app/?join=X"
@@ -930,6 +930,25 @@ assert ann[0]["title"] == "Voice is slow"
 J("post", "/api/admin/announcements", BOSS, id=ann[0]["id"], kind="incident", title="Voice is slow", text="Fixed", active=False)
 assert c.get("/api/announcements").json()["announcements"] == []
 assert c.post("/api/auth/login", json={"email": "p1@x.in", "password": "wrong-pass"}, headers={"X-Real-IP": "203.0.113.9"}).status_code == 401
+# Buy now queue: anyone can join, only an admin can read it
+LEAD = lambda **j: J("post", "/api/leads", {}, **j)  # noqa: E731
+assert LEAD(name="Ravi", phone="12345").status_code == 400 and LEAD(name=" ", phone="9876500001").status_code in (400, 422)
+server.LEAD_TIMES.clear()
+n1 = LEAD(name="Ravi", phone="+91 98765 00001", city="Pune").json()["place"]
+assert LEAD(name="Other", phone="09876500001").json()["place"] == n1            # same phone keeps its place
+assert LEAD(name="Meena", phone="98765-00002").json()["place"] > n1
+LEAD(name="Bot", phone="9876500003", website="http://spam")
+assert LEAD(name="Six", phone="9876500004").status_code == 200
+assert [LEAD(name="Six", phone="9876500004").status_code for _ in range(20)][-1] == 429
+assert J("get", "/api/admin/leads", A).status_code == 403 and c.get("/api/admin/leads").status_code == 401
+lds = J("get", "/api/admin/leads", BOSS).json()["leads"]
+assert [(x["name"], x["phone"]) for x in lds] == [("Ravi", "9876500001"), ("Meena", "9876500002"), ("Six", "9876500004")]
+assert J("put", f"/api/admin/leads/{n1}", BOSS, status="contacted").json()["leads"][0]["status"] == "contacted"
+assert J("put", f"/api/admin/leads/{n1}", BOSS, status="x").status_code == 422
+assert len(c.delete(f"/api/admin/leads/{n1}", headers=BOSS).json()["leads"]) == 2
+server.LEAD_TIMES.clear()
+assert LEAD(name="Six", phone="9876500004").json()["place"] == 2                 # the queue closes up after a delete
+
 log_ = J("get", "/api/admin/audit", BOSS).json()["audit"]
 assert any(a["action"] == "sign-in failed" and a["ip"] == "203.0.113.9" and not a["ok"] for a in log_)
 assert any(a["actor"] == "boss@x.in" and a["action"] == "POST /moderate" and "Nasty" in a["detail"] and a["ok"] for a in log_)
