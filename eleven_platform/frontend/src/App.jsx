@@ -4,6 +4,7 @@ import Family from './Family.jsx'
 import Help, { Notifications, pushKeep, pushOff } from './Help.jsx'
 import Billing from './Billing.jsx'
 import { useTheme } from './theme.jsx'
+import logo from './logo.svg'
 
 const API = ''
 
@@ -185,7 +186,7 @@ export default function App() {
       <div className="auth-wrap">
         <form className="auth-card" onSubmit={handleAuth}>
           <div className="brand" style={{ paddingLeft: 0 }}>
-            <div className="orb-wrap"><div className="orb" /></div>
+            <img src={logo} alt="" width="40" height="40" />
             <div>
               <h2 style={{ margin: 0, fontSize: 22 }}>Harikson</h2>
               <div className="muted">harikson.neuravolt.in · AI Robot &amp; Smart Home</div>
@@ -230,7 +231,7 @@ export default function App() {
       <aside className="sidebar">
         <div>
           <div className="brand">
-            <div className="orb-wrap"><div className="orb" /></div>
+            <img src={logo} alt="" width="40" height="40" />
             <div>
               <div style={{ fontWeight: 700, fontSize: 18 }}>Harikson</div>
               <div className="muted" style={{ fontSize: 12 }}>harikson.neuravolt.in</div>

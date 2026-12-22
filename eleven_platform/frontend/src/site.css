@@ -47,7 +47,9 @@ a { color: var(--link); }
 .site:not([data-at=hero]) .top { background: #100f26b8; backdrop-filter: blur(14px); }
 .top a { color: #fff; text-decoration: none; padding: 10px 0; }
 .top a:hover { text-decoration: underline; text-underline-offset: 5px; }
-.top .name { font-size: 24px; font-weight: 700; }
+.top .name { display: flex; align-items: center; gap: 11px; font-size: 25px; font-weight: 600; }
+.name svg { width: 30px; height: 30px; margin-top: -4px; }
+.name circle { transition: fill .3s; } .name:hover circle { fill: #4dffb0; }
 .top nav { display: flex; align-items: center; gap: 4px 26px; padding-right: 14px; }
 .top .btn { min-height: 46px; padding: 6px 22px; }
 .site:is([data-at=hero], :not([data-at])) .top .btn { display: none; }
@@ -237,7 +239,11 @@ dialog small { color: var(--soft); font-size: 15px; }
   .first { padding-top: 92px; min-height: min(100svh, 800px); grid-template-rows: auto 1fr; gap: 20px; }
   .say { padding-bottom: 0; gap: 22px; align-self: start; }
   .top .wide { display: none; }
-  .top nav { gap: 18px; }
+  .top { padding-left: 16px; }
+  .top .name { font-size: 22px; gap: 8px; }
+  .name svg { width: 26px; height: 26px; }
+  .top nav { gap: 14px; }
+  .top .btn { padding: 6px 17px; }
   .bot { align-self: end; }
   .bot > svg { width: min(74%, 38svh, 320px); }
   .bot .bubble { min-height: 62px; }
@@ -256,6 +262,8 @@ dialog small { color: var(--soft); font-size: 15px; }
   .steps svg { max-width: 96px; }
   dialog { margin: auto 0 0; width: 100%; max-width: none; border-radius: 28px 28px 0 0; padding: 28px 20px calc(24px + env(safe-area-inset-bottom)); }
 }
+/* Smallest phones: only the mark fits */
+@media (max-width: 350px) { .top .name { font-size: 0; } .top .name svg { width: 32px; height: 32px; margin: 0; } }
 /* Tied to your scrolling, where the browser supports it */
 @supports (animation-timeline: view()) {
   .bot { animation: sink linear both; animation-timeline: view(); animation-range: exit 0% exit 100%; }

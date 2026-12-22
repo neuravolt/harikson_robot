@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { AdminLeads, AdminAudit, AdminBilling, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
 import { useTheme } from './theme.jsx'
+import logo from './logo.svg'
 
 const TABS = [['overview', 'Overview'], ['buyers', 'Buyers'], ['support', 'Support'], ['robots', 'Robots'], ['people', 'Users & Money'], ['ai', 'AI'], ['log', 'Log']]
 const when = ts => ts ? new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
@@ -77,6 +78,7 @@ export default function AdminApp() {
             setForm({ email: form.email, password: '' }); setToken(r.token)
           } catch (ex) { setErr(ex.message) }
         }}>
+          <img src={logo} alt="" width="48" height="48" />
           <h2 style={{ margin: 0, fontSize: 22 }}>Harikson admin</h2>
           <div className="muted">For the Harikson team. Robot owners sign in at <a href="/app/">the app</a>.</div>
           <label htmlFor="email">Admin email</label>
@@ -98,7 +100,7 @@ export default function AdminApp() {
     <div className="shell">
       <aside className="sidebar">
         <div>
-          <div className="brand"><div style={{ fontWeight: 700, fontSize: 18 }}>Harikson admin</div></div>
+          <div className="brand"><img src={logo} alt="" width="36" height="36" /><div style={{ fontWeight: 700, fontSize: 18 }}>Harikson admin</div></div>
           <nav className="nav-list">{nav}</nav>
         </div>
         <div>
