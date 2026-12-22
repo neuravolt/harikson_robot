@@ -53,6 +53,15 @@ A, B = auth("a@x.in"), auth("b@x.in")
 # Database file cannot be downloaded through the web-app route
 assert not c.get("/..%2f..%2fbackend%2feleven.db").content.startswith(b"SQLite format 3"), "database leaked"
 
+# Website at /, customer app at /app/, admin panel at /admin/ (needs the built frontend, as in CI)
+if os.path.isdir(server.FRONTEND_DIST):
+    go = lambda p: c.get(p, follow_redirects=False)  # noqa: E731
+    assert "Open the app" in go("/").text and 'id="root"' in go("/app/").text and "Harikson admin" in go("/admin/").text
+    assert go("/privacy/").status_code == 200 and go("/nothing").status_code == 404
+    assert go("/admin/").headers["x-frame-options"] == "DENY"
+    assert go("/app?join=X").headers["location"] == "/app/?join=X"
+    assert go("/?pair=PR-1").headers["location"] == "/app/?pair=PR-1"   # stickers printed before the move
+
 # test-token: off by default; dev mode binds a new robot to the first account (A)
 db.ALLOW_TEST_TOKEN = False
 assert db.ensure_dev_device("PR-1", "test-token") is None
@@ -206,7 +215,16 @@ import llm  # noqa: E402
 assert c.get("/api/admin/llm", headers=A).status_code == 403
 assert c.put("/api/admin/llm", json={"provider": "claude"}, headers=A).status_code == 403
 assert c.get("/api/tenant/me", headers=A).json()["is_admin"] is False
-BOSS = auth("boss@x.in")
+CUST = auth("boss@x.in")
+assert c.get("/api/admin/llm", headers=CUST).status_code == 403   # the customer app's login never opens the admin panel
+assert c.get("/api/tenant/me", headers=CUST).json()["is_admin"] is False
+ADM = lambda e, p="pw-123456": c.post("/api/auth/admin", json={"email": e, "password": p})  # noqa: E731
+assert ADM("a@x.in").status_code == 401                           # right password, not an admin
+BOSS = {"Authorization": f"Bearer {ADM('boss@x.in').json()['token']}"}
+assert server.jwt.decode(BOSS["Authorization"][7:], server.JWT_SECRET, algorithms=["HS256"])["exp"] <= time.time() + 7200
+assert [ADM("boss@x.in", "wrong").status_code for _ in range(6)] == [401] * 5 + [429]
+assert ADM("boss@x.in").status_code == 429                        # locked for this IP, even with the right password
+server.ADMIN_FAILS.clear()
 assert c.get("/api/tenant/me", headers=BOSS).json()["is_admin"] is True
 assert server.llm_config()["provider"] == "gemini"  # default
 assert c.put("/api/admin/llm", json={"provider": "nope"}, headers=BOSS).status_code == 400

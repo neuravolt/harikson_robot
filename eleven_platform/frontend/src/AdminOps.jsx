@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Thread } from './Help.jsx'
+import { day, openInvoice } from './Billing.jsx'
 
 const inr = n => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
 const when = ts => ts ? new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
@@ -190,6 +191,67 @@ export function Rollout({ req, notify, r, reload }) {
         <select style={{ width: 'auto' }} aria-label={`Share of robots for ${r.version}`} value={pct} onChange={e => setPct(Number(e.target.value))}>{[...new Set([0, 5, 10, 25, 50, 100, r.rollout])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n}%</option>)}</select>
         <button className="btn ghost" disabled={pct === r.rollout} onClick={() => put({ rollout: pct })}>Set share</button>
         <button className="btn ghost" onClick={() => put({ paused: !r.paused })}>{r.paused ? 'Continue' : 'Pause'}</button>
+      </div>
+    </div>
+  )
+}
+
+// Super admin: revenue, plans editor, payments with refund, free days
+export function AdminBilling({ req, notify, token, users }) {
+  const [a, setA] = useState(null)
+  const [plansText, setPlansText] = useState('')
+  const [grant, setGrant] = useState({ tenant_id: '', days: 30, note: '' })
+  const load = () => req('/api/admin/billing').then(r => { setA(r); setPlansText(JSON.stringify(r.plans, null, 2)) }).catch(e => notify(e.message))
+  useEffect(() => { load() }, [])
+  if (!a) return null
+  return (
+    <div className="card" style={{ marginTop: 18 }}>
+      <div className="card-title"><h3>Billing (Cashfree)</h3><span className="badge accent">{a.enabled ? a.mode : 'keys not set'}</span></div>
+      <div className="row" style={{ gap: 28 }}>
+        {[['Paid, all time', inr(a.paid_total)], ['Paid, 30 days', inr(a.paid_30d)], ['Refunded', inr(a.refunded_total)], ['Active subscribers', a.active_subscribers]].map(([k, v]) => (
+          <div key={k}><div style={{ fontSize: 22, fontWeight: 700 }}>{v}</div><div className="muted">{k}</div></div>
+        ))}
+      </div>
+      <div className="grid-2" style={{ marginTop: 16 }}>
+        <div>
+          <label>Plans (price in ₹ including GST, days added)</label>
+          <textarea rows={8} style={{ fontFamily: 'monospace', fontSize: 12 }} value={plansText} onChange={e => setPlansText(e.target.value)} />
+          <button className="btn" style={{ marginTop: 8 }} onClick={async () => {
+            try { await req('/api/admin/billing/plans', { method: 'PUT', body: JSON.stringify({ plans: JSON.parse(plansText) }) }); notify('Plans saved'); load() }
+            catch (e) { notify(e.message.startsWith('Unexpected') ? 'Not valid JSON' : e.message) }
+          }}>Save Plans</button>
+        </div>
+        <div>
+          <label>Give free days (support credit)</label>
+          <select value={grant.tenant_id} onChange={e => setGrant({ ...grant, tenant_id: e.target.value })}>
+            <option value="">User…</option>
+            {users.map(u => <option key={u.tenant_id} value={u.tenant_id}>{u.email}</option>)}
+          </select>
+          <div className="row" style={{ marginTop: 8 }}>
+            <input type="number" min={1} max={3650} value={grant.days} onChange={e => setGrant({ ...grant, days: Number(e.target.value) })} />
+            <input style={{ flex: 1 }} placeholder="Reason" value={grant.note} onChange={e => setGrant({ ...grant, note: e.target.value })} />
+          </div>
+          <button className="btn" style={{ marginTop: 8 }} disabled={!grant.tenant_id || grant.days < 1} onClick={async () => {
+            try { await req('/api/admin/billing/grant', { method: 'POST', body: JSON.stringify(grant) }); notify('Days added'); load() } catch (e) { notify(e.message) }
+          }}>Give Days</button>
+        </div>
+      </div>
+      <div style={{ overflowX: 'auto', marginTop: 16 }}>
+        <table className="admin-table">
+          <thead><tr><th>Date</th><th>User</th><th>Plan</th><th>Amount</th><th>Status</th><th>Invoice</th><th></th></tr></thead>
+          <tbody>{a.payments.map(p => (
+            <tr key={p.order_id}>
+              <td>{day(p.paid_at || p.created_at)}</td><td>{p.email}</td><td>{p.plan_name}</td><td>{inr(p.amount)}</td><td>{p.status}</td>
+              <td>{p.invoice_no && <a href="#" onClick={e => { e.preventDefault(); openInvoice(req, token, p.order_id).catch(x => notify(x.message)) }}>{p.invoice_no}</a>}</td>
+              <td>{p.status === 'paid' && p.amount > 0 && (
+                <button className="btn" onClick={async () => {
+                  if (!confirm(`Refund ${inr(p.amount)} to ${p.email} through Cashfree? The plan days from this payment are removed. This cannot be undone.`)) return
+                  try { await req('/api/admin/billing/refund', { method: 'POST', body: JSON.stringify({ order_id: p.order_id }) }); notify('Refund started'); load() } catch (e) { notify(e.message) }
+                }}>Refund</button>
+              )}</td>
+            </tr>
+          ))}</tbody>
+        </table>
       </div>
     </div>
   )

@@ -1,9 +1,9 @@
 // Harikson portal service worker: makes the app installable and opens it
 // offline (shows the last loaded screens; live data needs the internet).
-const CACHE = 'harikson-v2'
+const CACHE = 'harikson-v3'
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/', '/manifest.json', '/icon-192.png'])))
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/app/', '/manifest.json', '/icon-192.png'])))
   self.skipWaiting()
 })
 
@@ -18,6 +18,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url)
   // Only this site's GETs; never cache account data or robot traffic
   if (e.request.method !== 'GET' || url.origin !== location.origin) return
+  if (e.request.mode === 'navigate' && !url.pathname.startsWith('/app')) return  // website and admin panel
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/v1/')) return
 
   if (e.request.mode === 'navigate') {
@@ -26,10 +27,10 @@ self.addEventListener('fetch', (e) => {
       fetch(e.request)
         .then((res) => {
           const copy = res.clone()
-          caches.open(CACHE).then((c) => c.put('/', copy))
+          caches.open(CACHE).then((c) => c.put('/app/', copy))
           return res
         })
-        .catch(() => caches.match('/'))
+        .catch(() => caches.match('/app/'))
     )
     return
   }
@@ -54,7 +55,7 @@ self.addEventListener('push', (e) => {
   let m = {}
   try { m = e.data.json() } catch { /* show the default */ }
   e.waitUntil(self.registration.showNotification(m.title || 'Harikson', {
-    body: m.body || '', icon: '/icon-192.png', tag: m.tag || undefined, data: { url: m.url || '/' }, requireInteraction: !!m.urgent,
+    body: m.body || '', icon: '/icon-192.png', tag: m.tag || undefined, data: { url: m.url || '/app/' }, requireInteraction: !!m.urgent,
   }))
 })
 

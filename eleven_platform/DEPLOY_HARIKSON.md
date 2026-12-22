@@ -36,7 +36,9 @@ calls `POST /v1/register` with `{device_id, factory_secret}` to get its own
 sudo cp ../Caddyfile /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
-- **Web App:** `https://harikson.neuravolt.in`
+- **Website:** `https://harikson.neuravolt.in`
+- **Customer app:** `https://harikson.neuravolt.in/app`
+- **Super admin:** `https://harikson.neuravolt.in/admin` (own login, 2 hours)
 - **ESP32 WebSocket:** `wss://harikson.neuravolt.in/v1/device`
 
 ## Logs

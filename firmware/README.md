@@ -91,7 +91,7 @@ the setup network opens for 10 minutes, then the robot restarts on the old Wi-Fi
 `secrets.h` is optional; if present its Wi-Fi is used only when nothing is saved (dev robot).
 
 ## Pairing sticker
-`factory.py` saves `stickers/<ID>.svg`, a QR code for `https://harikson.neuravolt.in/?pair=<ID>`.
+`factory.py` saves `stickers/<ID>.svg`, a QR code for `https://harikson.neuravolt.in/app/?pair=<ID>`.
 Scanning it opens the portal with the robot's ID filled in; the owner types the 6-digit code
 the robot speaks. The sticker holds no secret.
 

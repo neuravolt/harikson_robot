@@ -43,7 +43,7 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
     try { await req(path, { method, ...(body ? { body: JSON.stringify(body) } : {}) }); await load(); return true }
     catch (e) { notify(e.message); return false }
   }
-  const link = c => `${location.origin}/?join=${c.invite_code}`
+  const link = c => `${location.origin}/app/?join=${c.invite_code}`
   const unheard = inbox.filter(m => !m.heard).length
   const when = ts => new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -65,7 +65,7 @@ export default function Circles({ req, notify, devices, me, token, tenant, reloa
             <input style={{ flex: 1, textTransform: 'uppercase' }} maxLength={12} value={code} placeholder="AB7KQ2MZ" onChange={e => setCode(e.target.value)} />
             <button className="btn" disabled={code.trim().length < 6} onClick={async () => {
               if (await act('/api/circles/join', 'POST', { code: code.trim() })) {
-                setCode(''); history.replaceState(null, '', '/'); notify('Joined!')
+                setCode(''); history.replaceState(null, '', '/app/'); notify('Joined!')
               }
             }}>Join</button>
           </div>

@@ -456,3 +456,7 @@ input[type="range"]::-webkit-slider-thumb {
 :root[data-theme="light"] .admin-table th,
 :root[data-theme="light"] .admin-table td { border-bottom-color: rgba(15, 23, 42, 0.08); }
 :root[data-theme="dark"] { color-scheme: dark; }
+
+/* Admin panel: the sidebar has Sign Out on wide screens */
+@media (min-width: 821px) { .admin-out { display: none; } }
+.mobile-nav button { min-height: 44px; justify-content: center; }

@@ -179,7 +179,7 @@ export default function Vault({ focus, circle, req, notify, token, devices, me, 
                       const caption = prompt('Caption', it.caption)
                       if (caption !== null) act(`/api/vault/${it.id}`, 'PUT', { caption })
                     }}>Edit</button>}
-                    <button className="btn ghost" onClick={() => navigator.clipboard.writeText(`${location.origin}/?memory=${cid}.${it.id}`).then(() => notify('Link copied. Only members of this circle can open it.'), () => notify('Could not copy'))}>Copy link</button>
+                    <button className="btn ghost" onClick={() => navigator.clipboard.writeText(`${location.origin}/app/?memory=${cid}.${it.id}`).then(() => notify('Link copied. Only members of this circle can open it.'), () => notify('Could not copy'))}>Copy link</button>
                     {it.tenant_id !== me && <button className="btn ghost" onClick={() => report(req, notify, { item_id: it.id })}>Report</button>}
                     {manage(it) && <button className="btn ghost" onClick={() => confirm('Delete? You can restore it for 30 days.') && act(`/api/vault/${it.id}`, 'DELETE')}>Delete</button>}
                   </div>

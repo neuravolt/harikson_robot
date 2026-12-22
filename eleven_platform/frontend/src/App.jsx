@@ -2,8 +2,8 @@ import React, { useEffect, useState } from 'react'
 import Circles from './Circles.jsx'
 import Family from './Family.jsx'
 import Help, { Notifications, pushKeep, pushOff } from './Help.jsx'
-import { AdminAudit, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
-import Billing, { AdminBilling } from './Billing.jsx'
+import Billing from './Billing.jsx'
+import { useTheme } from './theme.jsx'
 
 const API = ''
 
@@ -15,7 +15,6 @@ const Icon = ({ name }) => {
     billing: 'M1 4h22v16H1zM1 10h22',
     help: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM9.1 9a3 3 0 0 1 5.8 1c0 2-2.9 3-2.9 3M12 17h.01',
     circle: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
-    admin: 'M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z',
     mesh: 'M12 3v6M5.6 18l4.2-4.2M18.4 18l-4.2-4.2M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
     settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
   }
@@ -29,10 +28,7 @@ const Icon = ({ name }) => {
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('eleven_jwt') || '')
   const [tenant, setTenant] = useState(null)
-  const [tab, setTab] = useState(() => { const q = new URLSearchParams(location.search); return q.get('join') || q.get('memory') ? 'circle' : ['circle', 'help', 'admin', 'billing', 'settings'].includes(q.get('tab')) ? q.get('tab') : q.get('order_id') ? 'billing' : 'devices' })
-  const [isAdmin, setIsAdmin] = useState(false)
-  const [diag, setDiag] = useState(null)
-  const [admTab, setAdmTab] = useState('overview')
+  const [tab, setTab] = useState(() => { const q = new URLSearchParams(location.search); return q.get('join') || q.get('memory') ? 'circle' : ['circle', 'help', 'billing', 'settings'].includes(q.get('tab')) ? q.get('tab') : q.get('order_id') ? 'billing' : 'devices' })
   const [news, setNews] = useState([])
   useEffect(() => {
     if (!token) return
@@ -41,36 +37,10 @@ export default function App() {
     const t = setInterval(get, 300000)
     return () => clearInterval(t)
   }, [token])
-  const [llmStatus, setLlmStatus] = useState(null)
-  const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
-  const [llmChecks, setLlmChecks] = useState(null)
-  const [checking, setChecking] = useState(false)
-  const [adm, setAdm] = useState({ overview: null, robots: [], users: [], releases: [], speech: null })
-  const [fw, setFw] = useState({ file: null, version: '' })
-  const [factoryIds, setFactoryIds] = useState('')
-  const [factoryOut, setFactoryOut] = useState(null)
   const [memories, setMemories] = useState([])
   const [newMemory, setNewMemory] = useState('')
   const loadMemories = () => req('/api/memories').then(r => setMemories(r.memories)).catch(e => notify(e.message))
-  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'auto')
-  useEffect(() => {
-    localStorage.setItem('theme', theme)
-    const mq = matchMedia('(prefers-color-scheme: light)')
-    const apply = () => {
-      const t = theme === 'auto' ? (mq.matches ? 'light' : 'dark') : theme
-      document.documentElement.dataset.theme = t
-      document.querySelector('meta[name=theme-color]')?.setAttribute('content', t === 'light' ? '#f3f5fa' : '#050814')
-    }
-    apply(); mq.addEventListener('change', apply)
-    return () => mq.removeEventListener('change', apply)
-  }, [theme])
-  const themePicker = (
-    <select aria-label="Theme" style={{ marginBottom: 8 }} value={theme} onChange={e => setTheme(e.target.value)}>
-            <option value="auto">Theme: Auto</option>
-            <option value="light">Theme: Light</option>
-            <option value="dark">Theme: Dark</option>
-          </select>
-  )
+  const themePicker = useTheme()
   const [quiet, setQuiet] = useState({ start: '', end: '' })
   const [devEvents, setDevEvents] = useState(null)
   const [editMem, setEditMem] = useState(null)
@@ -139,8 +109,6 @@ export default function App() {
         req('/api/mesh'),
       ])
       setTenant(me.tenant)
-      setIsAdmin(!!me.is_admin)
-      if (me.is_admin) showLlm(await req('/api/admin/llm'))
       setSettings({
         owner_name: me.tenant.owner_name,
         home_city: me.tenant.home_city,
@@ -169,25 +137,6 @@ export default function App() {
     return () => clearInterval(t)
   }, [token])
 
-  async function loadAdmin() {
-    try {
-      const [ov, rb, us, fwl, sp] = await Promise.all([
-        req('/api/admin/overview'), req('/api/admin/robots'), req('/api/admin/users'), req('/api/admin/firmware'),
-        req('/api/admin/speech'),
-      ])
-      setAdm({ overview: ov, robots: rb.robots, users: us.users, releases: fwl.releases, speech: sp })
-    } catch (e) { notify(e.message) }
-  }
-  useEffect(() => { if (tab === 'admin' && isAdmin) loadAdmin() }, [tab, isAdmin])
-
-  const when = ts => ts ? new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
-
-  function showLlm(st) {
-    setLlmStatus(st)
-    const cur = st.providers.find(p => p.name === st.active)
-    setLlmForm({ provider: st.active, model: cur?.model || '', base_url: st.base_url || '' })
-  }
-
   async function handleAuth(e) {
     e.preventDefault()
     setErr('')
@@ -198,7 +147,7 @@ export default function App() {
       }
       if (authMode === 'reset') {
         await req('/api/auth/reset', { method: 'POST', body: JSON.stringify({ token: resetToken, new: authForm.password }) })
-        history.replaceState(null, '', '/')
+        history.replaceState(null, '', '/app/')
         setAuthNote('Password changed. Sign in with the new one.'); setAuthMode('login'); return
       }
       const path = authMode === 'login' ? '/api/auth/login' : '/api/auth/register'
@@ -226,7 +175,6 @@ export default function App() {
     ['settings', 'Personalize'],
     ['billing', 'Plan & Billing'],
     ['help', 'Help'],
-    ...(isAdmin ? [['admin', 'Admin']] : []),
   ]
 
   const primaryDev = devices[0]
@@ -331,17 +279,6 @@ export default function App() {
           </div>
         ))}
         {tab === 'help' && <Help req={req} notify={notify} devices={devices} reload={loadAll} suspended={!!tenant?.suspended} />}
-        {tab === 'admin' && isAdmin && (
-          <div className="row" role="tablist" style={{ marginBottom: 4 }}>
-            {[['overview', 'Overview'], ['support', 'Support'], ['robots', 'Robots'], ['people', 'Users & Money'], ['ai', 'AI'], ['log', 'Log']].map(([k, l]) => (
-              <button key={k} role="tab" aria-selected={admTab === k} className={admTab === k ? 'btn' : 'btn ghost'} onClick={() => setAdmTab(k)}>{l}</button>
-            ))}
-          </div>
-        )}
-        {tab === 'admin' && isAdmin && admTab === 'support' && <AdminDesk req={req} notify={notify} />}
-        {tab === 'admin' && isAdmin && admTab === 'log' && <AdminAudit req={req} notify={notify} />}
-        {tab === 'admin' && isAdmin && admTab === 'ai' && <AdminCost req={req} notify={notify} />}
-
         {tab === 'devices' && (
           <>
             {primaryDev ? (
@@ -734,224 +671,6 @@ export default function App() {
               }}>Delete Account</button>
             </div>
           </div>
-        )}
-        {tab === 'admin' && isAdmin && admTab === 'overview' && <AdminStatus req={req} notify={notify} />}
-        {tab === 'admin' && isAdmin && admTab === 'overview' && adm.overview && (
-          <div className="card" style={{ marginBottom: 18 }}>
-            <div className="card-title"><h3>Overview</h3><button className="btn" onClick={loadAdmin}>Refresh</button></div>
-            <div className="row" style={{ gap: 28 }}>
-              {[['Users', adm.overview.users], ['Robots made', adm.overview.robots_made], ['Paired', adm.overview.robots_paired],
-                ['Online now', adm.overview.live_robots], ['Lost', adm.overview.robots_lost],
-                ['Voice turns, 24 h', adm.overview.turns_24h], ['Active users, 24 h', adm.overview.active_users_24h]].map(([k, v]) => (
-                <div key={k}><div style={{ fontSize: 26, fontWeight: 700 }}>{v}</div><div className="muted">{k}</div></div>
-              ))}
-            </div>
-            {adm.overview.usage.length > 0 && (
-              <table className="admin-table" style={{ marginTop: 16 }}>
-                <thead><tr><th>Day (IST)</th><th>Voice turns</th><th>Users</th></tr></thead>
-                <tbody>{[...adm.overview.usage].reverse().map(d => <tr key={d.day}><td>{d.day}</td><td>{d.turns}</td><td>{d.users}</td></tr>)}</tbody>
-              </table>
-            )}
-          </div>
-        )}
-
-        {tab === 'admin' && isAdmin && admTab === 'ai' && llmStatus && (
-          <div className="grid-2">
-            <div className="card">
-              <div className="card-title"><h3>AI Provider</h3><span className="badge accent">Super Admin · all robots</span></div>
-              <label>Provider</label>
-              <select value={llmForm.provider} onChange={e => {
-                const p = llmStatus.providers.find(x => x.name === e.target.value)
-                setLlmForm({ ...llmForm, provider: e.target.value, model: p?.model || '' })
-              }}>
-                {llmStatus.providers.map(p => (
-                  <option key={p.name} value={p.name}>
-                    {{ gemini: 'Google Gemini', claude: 'Anthropic Claude', openai: 'OpenAI', custom: 'Custom LLM (OpenAI-compatible)' }[p.name]}
-                    {p.name !== 'custom' && !p.key_set ? ' (no key on server)' : ''}
-                  </option>
-                ))}
-              </select>
-              <label>Model</label>
-              <input value={llmForm.model} onChange={e => setLlmForm({ ...llmForm, model: e.target.value })} />
-              {llmForm.provider === 'custom' && (<>
-                <label>Base URL (e.g. http://127.0.0.1:11434/v1 for Ollama)</label>
-                <input value={llmForm.base_url} onChange={e => setLlmForm({ ...llmForm, base_url: e.target.value })} />
-              </>)}
-              <p style={{ fontSize: 13, opacity: 0.7 }}>API keys stay in the server's /etc/harikson.env, never here. Active now: <b>{llmStatus.active}</b></p>
-              <button className="btn" style={{ marginTop: 8, width: '100%' }} onClick={async () => {
-                try { showLlm(await req('/api/admin/llm', { method: 'PUT', body: JSON.stringify(llmForm) })) }
-                catch (e) { notify(e.message); return }
-                notify(`Robots now use ${llmForm.provider}`)
-              }}>Use This Provider</button>
-            </div>
-            <div className="card">
-              <div className="card-title"><h3>Latency Check</h3><span className="badge accent">real request</span></div>
-              <p style={{ fontSize: 13, opacity: 0.7 }}>Sends one short question to every provider with a key. "First word" is what the robot's user waits for.</p>
-              <button className="btn" disabled={checking} style={{ width: '100%' }} onClick={async () => {
-                setChecking(true)
-                try { setLlmChecks((await req('/api/admin/llm/check', { method: 'POST', body: '{}' })).results) }
-                catch (e) { notify(e.message) }
-                setChecking(false)
-              }}>{checking ? 'Checking…' : 'Check All Providers'}</button>
-              {llmChecks && (
-                <table style={{ width: '100%', marginTop: 14, fontSize: 14, borderCollapse: 'collapse' }}>
-                  <thead><tr><th align="left">Provider</th><th align="right">First word</th><th align="right">Total</th></tr></thead>
-                  <tbody>
-                    {llmChecks.length === 0 && <tr><td colSpan={3}>No provider has a key yet.</td></tr>}
-                    {[...llmChecks].sort((a, b) => (b.ok - a.ok) || ((a.first_ms ?? 1e9) - (b.first_ms ?? 1e9))).map(r => (
-                      <tr key={r.provider}>
-                        <td>{r.provider}<div style={{ fontSize: 12, opacity: 0.6 }}>{r.model}</div></td>
-                        {r.ok
-                          ? (<><td align="right">{r.first_ms} ms</td><td align="right">{r.total_ms} ms</td></>)
-                          : (<td colSpan={2} align="right" style={{ color: '#d33' }}>{r.error}</td>)}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-        )}
-
-        {tab === 'admin' && isAdmin && admTab === 'ai' && adm.speech && (
-          <div className="card" style={{ marginTop: 18 }}>
-            <div className="card-title"><h3>Speech</h3><span className="badge accent">all robots</span></div>
-            <p className="muted">Free providers are the default. A paid one that fails falls back to the free one. Owners pick Hindi or English by their voice in Personalize.</p>
-            <div className="grid-2">
-              <div>
-                <label>Speech to text (listening)</label>
-                <select value={adm.speech.stt} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, stt: e.target.value } })}>
-                  {adm.speech.stt_providers.map(p => <option key={p.name} value={p.name}>
-                    {{ google: 'Google (free)', deepgram: 'Deepgram (paid, faster)', openai: 'OpenAI (paid)' }[p.name]}{p.key_set ? '' : ' (no key on server)'}</option>)}
-                </select>
-              </div>
-              <div>
-                <label>Text to speech (robot voice)</label>
-                <select value={adm.speech.tts} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, tts: e.target.value } })}>
-                  {adm.speech.tts_providers.map(p => <option key={p.name} value={p.name}>
-                    {{ edge: 'Microsoft Edge voices (free, owner picks)', openai: 'OpenAI voice (paid, same for all)' }[p.name]}{p.key_set ? '' : ' (no key on server)'}</option>)}
-                </select>
-                {adm.speech.tts === 'openai' && (<>
-                  <label>OpenAI voice</label>
-                  <select value={adm.speech.openai_voice} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, openai_voice: e.target.value } })}>
-                    {adm.speech.openai_voices.map(v => <option key={v} value={v}>{v}</option>)}
-                  </select>
-                </>)}
-              </div>
-            </div>
-            <button className="btn" style={{ marginTop: 12 }} onClick={async () => {
-              try {
-                const sp = await req('/api/admin/speech', { method: 'PUT', body: JSON.stringify({ stt: adm.speech.stt, tts: adm.speech.tts, openai_voice: adm.speech.openai_voice }) })
-                setAdm({ ...adm, speech: sp }); notify('Speech settings saved')
-              } catch (e) { notify(e.message) }
-            }}>Save Speech Settings</button>
-          </div>
-        )}
-
-        {tab === 'admin' && isAdmin && (
-          <>
-            {admTab === 'robots' && <div className="card" style={{ marginTop: 18 }}>
-              <div className="card-title"><h3>Robots</h3><span className="badge accent">{adm.robots.length}</span></div>
-              <div style={{ overflowX: 'auto' }}>
-                <table className="admin-table">
-                  <thead><tr><th>ID</th><th>Owner</th><th>Name</th><th>Firmware</th><th>Status</th><th>Last seen</th><th>Warranty until</th><th></th></tr></thead>
-                  <tbody>{adm.robots.map(r => (
-                    <tr key={r.device_id}>
-                      <td>{r.device_id}</td><td>{r.owner || (r.registered ? 'not paired' : 'not registered')}</td><td>{r.name || '—'}</td>
-                      <td>{r.fw_version || '—'}</td>
-                      <td>{r.lost ? <b style={{ color: '#d33' }}>LOST</b> : r.online ? 'online' : 'offline'}</td>
-                      <td>{when(r.last_seen)}</td>
-                      <td>{when(r.warranty_until)}</td>
-                      <td><button className="btn ghost" title="Needs the owner's consent" onClick={async () => {
-                        try { setDiag({ id: r.device_id, ...(await req(`/api/admin/robots/${r.device_id}/events`)) }) } catch (e) { notify(e.message) }
-                      }}>Diagnostics</button> {r.made_at !== null && (
-                        <button className="btn" onClick={async () => {
-                          if (!r.lost && !confirm(`Block ${r.device_id}? It goes offline and cannot be used, reset or paired until unblocked.`)) return
-                          try { await req(`/api/admin/robots/${r.device_id}/lost`, { method: 'POST', body: JSON.stringify({ lost: !r.lost }) }) }
-                          catch (e) { notify(e.message); return }
-                          loadAdmin()
-                        }}>{r.lost ? 'Unblock' : 'Block'}</button>
-                      )}</td>
-                    </tr>
-                  ))}</tbody>
-                </table>
-              </div>
-              {diag && (
-                <div className="list-row" style={{ display: 'block', marginTop: 12 }}>
-                  <div className="between"><b>Diagnostics: {diag.id}</b><button className="btn ghost" onClick={() => setDiag(null)}>Close</button></div>
-                  {diag.robot && <div className="muted">Firmware {diag.robot.fw_version} · Wi-Fi {diag.robot.rssi} dBm · free memory {Math.round(diag.robot.heap / 1024)} KB · up {Math.round(diag.robot.uptime / 3600)} h · shared until {when(diag.robot.diag_until)}</div>}
-                  {diag.events.map((e, i) => <div key={i} className="muted">{when(e.at)} · {e.event} {e.detail}</div>)}
-                </div>
-              )}
-            </div>}
-
-            {admTab === 'people' && <AdminBilling req={req} notify={notify} token={token} users={adm.users} />}
-
-            {admTab === 'people' && <div className="card" style={{ marginTop: 18 }}>
-              <div className="card-title"><h3>Users</h3><span className="badge accent">{adm.users.length}</span></div>
-              <div style={{ overflowX: 'auto' }}>
-                <table className="admin-table">
-                  <thead><tr><th>Email</th><th>Name</th><th>City</th><th>Robots</th><th>Joined</th><th>Last active</th></tr></thead>
-                  <tbody>{adm.users.map(u => (
-                    <tr key={u.tenant_id}><td>{u.email}</td><td>{u.owner_name}</td><td>{u.home_city}</td><td>{u.robots}{u.suspended ? ' · suspended' : ''}</td>
-                      <td>{when(u.created_at)}</td><td>{when(u.last_active)}</td></tr>
-                  ))}</tbody>
-                </table>
-              </div>
-            </div>}
-
-            {admTab === 'robots' && <div className="grid-2" style={{ marginTop: 18 }}>
-              <div className="card">
-                <div className="card-title"><h3>Firmware Update (OTA)</h3></div>
-                <p className="muted">Arduino IDE: Sketch → Export Compiled Binary, then pick the app .bin (not "merged"). The version must match FW_VERSION in that build. Robots update when idle and roll back by themselves if the build cannot reach the server. Start with a small share; an update that fails on 3 robots pauses by itself.</p>
-                <label>App .bin file</label>
-                <input type="file" accept=".bin" onChange={e => setFw({ ...fw, file: e.target.files[0] || null })} />
-                <label>Version</label>
-                <input value={fw.version} placeholder={adm.releases[0] ? `higher than ${adm.releases[0].version}` : '0.2.0'} onChange={e => setFw({ ...fw, version: e.target.value })} />
-                <label>First offer it to</label>
-                <select value={fw.rollout ?? 10} onChange={e => setFw({ ...fw, rollout: Number(e.target.value) })}>
-                  {[5, 10, 25, 50, 100].map(n => <option key={n} value={n}>{n}% of robots</option>)}
-                </select>
-                <button className="btn" style={{ marginTop: 12, width: '100%' }} disabled={!fw.file || !fw.version} onClick={async () => {
-                  if (!confirm(`Publish firmware ${fw.version} to ${fw.rollout ?? 10}% of robots?`)) return
-                  const res = await fetch(`${API}/api/admin/firmware?version=${encodeURIComponent(fw.version)}&rollout=${fw.rollout ?? 10}`, {
-                    method: 'POST', body: fw.file,
-                    headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` },
-                  })
-                  const data = await res.json().catch(() => ({}))
-                  if (!res.ok) { notify(data.detail || 'Upload failed'); return }
-                  notify(`Published ${data.version}`)
-                  setFw({ file: null, version: '' })
-                  loadAdmin()
-                }}>Publish</button>
-                {adm.releases.map(r => <Rollout key={r.version} r={r} req={req} notify={notify} reload={loadAdmin} />)}
-              </div>
-
-              <div className="card">
-                <div className="card-title"><h3>Factory: Add Robots</h3><span className="badge accent">secret shown once</span></div>
-                <p className="muted">One robot ID per line, as the robot prints on Serial ("[ID] PR-…"). Type each secret into its robot over Serial as F&lt;secret&gt;, and print its QR on the box.</p>
-                <textarea rows={4} value={factoryIds} placeholder="PR-927A9808" onChange={e => setFactoryIds(e.target.value)} />
-                <button className="btn" style={{ marginTop: 12, width: '100%' }} onClick={async () => {
-                  try {
-                    const r = await req('/api/admin/factory', { method: 'POST', body: JSON.stringify({ device_ids: factoryIds.split(/[\s,]+/).filter(Boolean) }) })
-                    setFactoryOut(r.robots); setFactoryIds(''); loadAdmin()
-                  } catch (e) { notify(e.message) }
-                }}>Add to Inventory</button>
-                {factoryOut && factoryOut.map(r => (
-                  <div key={r.device_id} className="list-row" style={{ marginTop: 12, display: 'block' }}>
-                    <b>{r.device_id}</b>
-                    {r.error ? <div style={{ color: '#d33' }}>{r.error}</div> : (<>
-                      <div className="muted">Secret (copy now, not shown again):</div>
-                      <code style={{ wordBreak: 'break-all', userSelect: 'all' }}>{r.secret}</code>
-                      <div className="row" style={{ marginTop: 8 }}>
-                        <a className="btn" download={`${r.device_id}.svg`} href={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(r.qr_svg)}>Download QR sticker</a>
-                      </div>
-                    </>)}
-                  </div>
-                ))}
-              </div>
-            </div>}
-          </>
         )}
       </main>
 

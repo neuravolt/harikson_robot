@@ -28,7 +28,7 @@ import wave
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import jwt
 import numpy as np
@@ -100,8 +100,10 @@ PENDING_DEVICES: dict[str, dict] = {}  # registered robots waiting to be paired:
 
 
 # ===================== Auth Helpers =====================
-def make_jwt(tenant_id: str, email: str) -> str:
-    payload = {"sub": tenant_id, "email": email, "pv": db.password_stamp(tenant_id), "exp": int(time.time()) + 86400 * 30}
+def make_jwt(tenant_id: str, email: str, admin: bool = False) -> str:
+    """Customer login: 30 days. Admin panel login: 2 hours, and only it opens /api/admin."""
+    payload = {"sub": tenant_id, "email": email, "pv": db.password_stamp(tenant_id),
+               "exp": int(time.time()) + (7200 if admin else 86400 * 30), "adm": admin}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
 
@@ -116,6 +118,7 @@ def get_current_tenant(authorization: str | None = Header(default=None)) -> dict
             raise HTTPException(status_code=401, detail="Tenant not found")
         if payload.get("pv") != db.password_stamp(ten["tenant_id"]):
             raise HTTPException(status_code=401, detail="Password changed: please sign in again")
+        ten["admin_session"] = payload.get("adm") is True
         return ten
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
@@ -1385,7 +1388,7 @@ async def start_call(ten: dict, did: str, to: str) -> tuple[bool, str]:
     asyncio.create_task(call_send(did, {"type": "call", "state": "ringing"}))
     for t in {m["tenant"] for m in call["members"].values()} - {tid}:
         asyncio.create_task(asyncio.to_thread(push_to, t, f"{call['from_name']} is calling", "Answer on your robot or in the app.",
-                                              "/?tab=circle", True, f"call-{call['id']}"))
+                                              "/app/?tab=circle", True, f"call-{call['id']}"))
     call["task"] = asyncio.create_task(call_loop(call))
     log.info("call %s: %d robots ringing", call["id"], len(call["members"]) - 1)
     return True, f"Calling {name}."
@@ -1401,7 +1404,7 @@ def call_missed(call: dict, tenant_id: str) -> None:
         return
     call["missed"].add(tenant_id)
     asyncio.create_task(asyncio.to_thread(push_to, tenant_id, f"Missed call from {call['from_name']}", "Say Harikson, call back.",
-                                          "/?tab=circle", False, f"call-{call['id']}"))
+                                          "/app/?tab=circle", False, f"call-{call['id']}"))
 
 
 async def call_loop(call: dict) -> None:
@@ -1705,14 +1708,14 @@ def push_to(tenant_id: str | None, title: str, body: str, url: str = "/", urgent
 
 def push_messages(rows: list[dict]) -> None:
     for m in rows:
-        push_to(m["to_tenant"], m["from_name"], m["text"], "/?tab=circle", bool(m["urgent"]), f"msg-{m['id']}")
+        push_to(m["to_tenant"], m["from_name"], m["text"], "/app/?tab=circle", bool(m["urgent"]), f"msg-{m['id']}")
 
 
 def push_admins(title: str, body: str) -> None:
     for e in ADMIN_EMAILS:
         t = db.tenant_by_email(e)
         if t:
-            push_to(t, title, body, "/?tab=admin")
+            push_to(t, title, body, "/admin/")
 
 
 async def automation_loop() -> None:
@@ -1869,13 +1872,33 @@ def api_register(body: AuthBody):
 @app.post("/api/auth/login")
 def api_login(body: AuthBody, request: Request):
     ten = db.authenticate_tenant(body.email, body.password)
-    if ten and is_admin(ten):
-        audit(request, ten["email"], "admin signed in")
     if not ten:
         log.warning("login failed for an account")
         audit(request, body.email.strip().lower(), "sign-in failed", ok=False)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"token": make_jwt(ten["tenant_id"], ten["email"]), "tenant": ten}
+
+
+ADMIN_FAILS: dict[str, list[float]] = {}  # wrong admin sign-ins by IP
+
+
+@app.post("/api/auth/admin")
+def api_admin_login(body: AuthBody, request: Request):
+    """Admin panel sign-in. 5 wrong tries from one IP: wait 15 minutes."""
+    ip, now = caller_ip(request), time.time()
+    for k in [k for k, v in ADMIN_FAILS.items() if v[-1] < now - 900]:
+        del ADMIN_FAILS[k]
+    tries = ADMIN_FAILS.get(ip, [])
+    if len(tries) >= 5:
+        raise HTTPException(status_code=429, detail="Too many wrong tries. Wait 15 minutes.")
+    ten = db.authenticate_tenant(body.email, body.password)
+    if not ten or ten["email"].lower() not in ADMIN_EMAILS:
+        ADMIN_FAILS[ip] = tries + [now]
+        audit(request, body.email.strip().lower(), "admin sign-in failed", ok=False)
+        raise HTTPException(status_code=401, detail="Wrong email or password, or not an admin account")
+    ADMIN_FAILS.pop(ip, None)
+    audit(request, ten["email"], "admin signed in")
+    return {"token": make_jwt(ten["tenant_id"], ten["email"], admin=True)}
 
 
 class PasswordChangeBody(BaseModel):
@@ -1936,7 +1959,7 @@ async def api_forgot(body: ForgotBody):
     r = db.new_password_reset(body.email)
     if r:
         t, token = r
-        link = f"{PORTAL_URL}/?reset={token}"
+        link = f"{PORTAL_URL}/app/?reset={token}"
         asyncio.create_task(asyncio.to_thread(
             send_email, t["email"], "Reset your Harikson password",
             f"Hi {t['owner_name']},\n\nOpen this link within 30 minutes to set a new password:\n{link}\n\n"
@@ -1969,7 +1992,7 @@ async def api_delete_account(body: PasswordBody, request: Request, ten: dict = D
 
 
 def is_admin(ten: dict) -> bool:
-    return ten["email"].lower() in ADMIN_EMAILS
+    return bool(ten.get("admin_session")) and ten["email"].lower() in ADMIN_EMAILS
 
 
 def caller_ip(request: Request) -> str:
@@ -2470,7 +2493,7 @@ def api_billing_order(body: OrderBody, ten: dict = Depends(get_current_tenant)):
     db.create_payment(order_id, ten["tenant_id"], plan, body.state)
     try:
         o = billing.create_order(order_id, plan["price"], ten["tenant_id"], ten["email"], phone, ten["owner_name"],
-                                 f"{PORTAL_URL}/?order_id={order_id}", f"{PORTAL_URL}/v1/cashfree/webhook", plan["name"])
+                                 f"{PORTAL_URL}/app/?order_id={order_id}", f"{PORTAL_URL}/v1/cashfree/webhook", plan["name"])
     except Exception as exc:
         log.error("cashfree order failed: %s", exc)
         raise HTTPException(status_code=502, detail="Could not start the payment. Please try again.")
@@ -2701,7 +2724,7 @@ def api_admin_factory(body: FactoryBody, ten: dict = Depends(require_admin)):
         except sqlite3.IntegrityError:
             out.append({"device_id": d, "error": "already in the inventory"})
             continue
-        url = f"{PORTAL_URL}/?pair={d}"
+        url = f"{PORTAL_URL}/app/?pair={d}"
         svg = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage).to_string().decode()
         out.append({"device_id": d, "secret": secret, "pair_url": url, "qr_svg": svg})
     log.warning("factory: %d robots added by super admin %s", sum("secret" in o for o in out), ten["email"])
@@ -3875,7 +3898,7 @@ async def api_admin_ticket(tid: int, body: AdminTicketBody, _: dict = Depends(re
         say = f"Return of {t['device_id']}: {body.rma_status}{f' by {new}' if new else ''}. {say}".strip()
     if say:
         db.ticket_reply(tid, say, from_support=True)
-        asyncio.create_task(asyncio.to_thread(push_to, t["tenant_id"], f"Support: {t['subject']}", say, "/?tab=help", False, f"ticket-{tid}"))
+        asyncio.create_task(asyncio.to_thread(push_to, t["tenant_id"], f"Support: {t['subject']}", say, "/app/?tab=help", False, f"ticket-{tid}"))
     if body.status:
         db.update_ticket(tid, status=body.status)
     return {"ticket": db.tickets(ticket_id=tid)[0]}
@@ -3985,16 +4008,27 @@ def api_admin_health(_: dict = Depends(require_admin)):
     return {"checks": [{"name": n, "ok": ok, "info": i} for n, ok, i in checks]}
 
 
-# Serve built React frontend if present
+# Built site: / website, /app/ customer app, /admin/ super admin panel
 FRONTEND_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist")
 if os.path.isdir(FRONTEND_DIST):
     app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIST, "assets")), name="assets")
 
     @app.get("/{full_path:path}")
-    def serve_spa(full_path: str):
+    def serve_site(full_path: str, request: Request):
+        query = f"?{request.url.query}" if request.url.query else ""
+        if full_path in ("app", "admin", "privacy"):
+            return RedirectResponse(f"/{full_path}/{query}", status_code=302)
+        # Box stickers and links made before the app moved to /app/
+        if not full_path and {"pair", "join", "memory", "reset", "order_id", "tab"} & set(request.query_params):
+            return RedirectResponse(f"/app/{query}", status_code=302)
         root = os.path.realpath(FRONTEND_DIST)
-        candidate = os.path.realpath(os.path.join(root, full_path))
+        path = os.path.realpath(os.path.join(root, full_path))
+        if os.path.isdir(path):
+            path = os.path.join(path, "index.html")
         # Only files inside dist/ (blocks /..%2f..%2fbackend/eleven.db)
-        if full_path and candidate.startswith(root + os.sep) and os.path.isfile(candidate):
-            return FileResponse(candidate)
-        return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
+        if not path.startswith(root + os.sep) or not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="Page not found")
+        headers = {"Cache-Control": "no-cache"}
+        if full_path.startswith("admin"):
+            headers |= {"X-Robots-Tag": "noindex, nofollow", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}
+        return FileResponse(path, headers=headers)

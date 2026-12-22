@@ -11,5 +11,5 @@ ReactDOM.createRoot(document.getElementById('root')).render(
 
 // Installable app: service worker only in the built portal (not in vite dev)
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js'))
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js', { scope: '/app/' }))
 }

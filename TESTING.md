@@ -1,6 +1,6 @@
 # Harikson: test checklist
 
-Everything below is built and deployed to https://harikson.neuravolt.in (server and portal).
+Everything below is built and deployed to https://harikson.neuravolt.in (server and website): landing page at `/`, customer app at `/app`, super admin at `/admin`.
 The firmware is in the repo; flash it once (step 0). Tick each line as you go.
 
 ## Before testing (one time, on the VPS)
@@ -9,7 +9,7 @@ Add to `/etc/harikson.env`, then run `pm2 restart harikson`:
 
 | Line | Needed for |
 |---|---|
-| `HARIKSON_ADMIN_EMAILS=you@example.com` | the Admin tab (your own login email) |
+| `HARIKSON_ADMIN_EMAILS=you@example.com` | the admin panel at `/admin` (register this email at `/app` first, then add the line) |
 | `GEMINI_API_KEY=...` (new key, the old one must be rotated) | AI answers (default provider) |
 | `ANTHROPIC_API_KEY=...` / `OPENAI_API_KEY=...` | optional: other AI providers, OpenAI speech |
 | `DEEPGRAM_API_KEY=...` | optional: faster paid listening |
@@ -31,7 +31,7 @@ After this release everyone has to sign in once more (logins now end when a pass
 - [ ] Wrong password: after about 20 s the setup network comes back
 - [ ] BOOT held 3–8 s: setup page opens again (to change Wi-Fi)
 
-## 2. Factory, pairing and QR (Admin tab)
+## 2. Factory, pairing and QR (admin panel)
 
 - [ ] Admin → Factory: paste the robot ID → secret shown once + QR sticker download
 - [ ] Serial: `F<secret>` → robot registers
@@ -100,7 +100,7 @@ Say each after the wake word:
 - [ ] Download My Data → JSON file with your data, no passwords
 - [ ] Delete Account (test account only) → signed out; robot asks to be paired again
 
-## 9. Super admin (Admin tab, your email in HARIKSON_ADMIN_EMAILS)
+## 9. Super admin (`/admin`, your email in HARIKSON_ADMIN_EMAILS)
 
 - [ ] Overview numbers and per-day voice turns
 - [ ] Robots list: block a test robot → it goes offline and cannot reconnect; unblock → works
@@ -108,7 +108,8 @@ Say each after the wake word:
 - [ ] AI Provider: switch Gemini / Claude / OpenAI → robot still answers; Latency Check shows times
 - [ ] Speech: switch listening to Deepgram or OpenAI (key needed) → robot still hears; break the key → falls back to free Google
 - [ ] Firmware (OTA): Arduino Sketch → Export Compiled Binary → upload the app `.bin` with a higher `FW_VERSION` → idle robot updates and stays on the new version
-- [ ] A non-admin account does not see the Admin tab
+- [ ] A non-admin account cannot sign in at `/admin`; the app at `/app` has no admin screens
+- [ ] The admin login ends after 2 hours, or when the browser tab is closed
 
 ## 10. Lost robot
 

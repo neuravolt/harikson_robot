@@ -28,7 +28,7 @@ db.init_db()
 os.makedirs(STICKERS, exist_ok=True)
 for device_id in sys.argv[1:]:
     secret = db.add_inventory(device_id)
-    url = f"{PORTAL}/?pair={device_id}"
+    url = f"{PORTAL}/app/?pair={device_id}"
     qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage).save(
         os.path.join(STICKERS, f"{device_id}.svg"))
     print(f"{device_id}\t{secret}\t{url}")
