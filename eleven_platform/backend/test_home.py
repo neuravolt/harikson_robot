@@ -27,7 +27,7 @@ c = TestClient(server.app)
 said: list[tuple] = []
 
 
-async def _say(did, text, gesture=None, follow_up=False, message=False):
+async def _say(did, text, gesture=None, follow_up=False, message=False, **_):
     said.append((did, text))
     return True
 server.push_tts_to_device = _say

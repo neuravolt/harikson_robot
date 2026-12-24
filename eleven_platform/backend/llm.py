@@ -126,6 +126,10 @@ def _tool_call(name, raw) -> dict:
     return {"tool": name, "args": raw if isinstance(raw, dict) else {}}
 
 
+class Broke(RuntimeError):
+    """The service stopped in the middle of an answer ("high demand"), after it had said that all is well."""
+
+
 def _gemini(key, model, system, turns, tools, used) -> Iterator:
     contents = [{"role": "model" if t["role"] == "assistant" else "user", "parts": [{"text": t["content"]}]} for t in turns]
     payload = {
@@ -154,6 +158,8 @@ def _gemini(key, model, system, turns, tools, used) -> Iterator:
         break
     with r:
         for chunk in _sse_json(r):
+            if chunk.get("error"):
+                raise Broke(str(chunk["error"].get("message") if isinstance(chunk["error"], dict) else chunk["error"])[:200])
             if u := chunk.get("usageMetadata"):  # running totals
                 used.update(i=u.get("promptTokenCount") or 0, o=(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0))
             for cand in chunk.get("candidates") or []:
@@ -241,6 +247,16 @@ def quick_reply(cfg: dict, system: str, turns: list[dict], tools: list[dict] | N
             raise
         time.sleep(LIMIT_WAIT)  # both are over their limit for this minute: one more try beats no answer
         yield from ask()
+
+
+def whole(cfg: dict, system: str, turns: list[dict]) -> str:
+    """The full answer as one text; asked once more if it broke off."""
+    for last in (False, True):
+        try:
+            return "".join(x for x in quick_reply(cfg, system, turns) if isinstance(x, str)).strip()
+        except Broke:
+            if last:
+                raise
 
 
 def first_of_two(make, other=None, after: float = 1.0) -> Iterator:

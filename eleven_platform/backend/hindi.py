@@ -17,6 +17,9 @@ _LONG = r"\d+ (?:hour|minute|second)s?(?: \d+ (?:minute|second)s?)*"
 _SKY = {"clear": "आसमान साफ़", "sunny": "धूप", "partly cloudy": "हल्के बादल", "cloudy": "बादल", "overcast": "घने बादल", "mist": "धुंध", "fog": "कोहरा", "smoke": "धुआँ", "haze": "धुंध", "smoky haze": "धुएँ वाली धुंध",
         "patchy rain nearby": "आसपास हल्की बारिश", "light rain": "हल्की बारिश", "light drizzle": "बूँदाबाँदी", "patchy light drizzle": "बूँदाबाँदी", "light rain shower": "हल्की बौछारें", "moderate rain": "बारिश", "heavy rain": "तेज़ बारिश",
         "moderate or heavy rain shower": "तेज़ बौछारें", "thundery outbreaks in nearby": "आसपास गरज के साथ बारिश", "patchy light rain with thunder": "गरज के साथ हल्की बारिश", "moderate or heavy rain with thunder": "गरज के साथ तेज़ बारिश"}
+_WDAY = "(?:" + "|".join(_DAYS) + r") \d{1,2} (?:" + "|".join(_MONTHS) + ")"
+_EVERY = {"day": "दिन", "week": "हफ़्ते", "month": "महीने", "year": "साल"}
+_GOAL = {"open": "बाकी", "done": "हो गया", "partly done": "थोड़ा हुआ", "not today": "आज नहीं"}
 _KIND = {"alarm": "अलार्म", "reminder": "रिमाइंडर", "timer": "टाइमर"}
 _LABEL = {"Alarm": "अलार्म", "Reminder": "रिमाइंडर", "Medicine": "दवाई", "Wake up": "उठने का अलार्म"}
 
@@ -38,6 +41,25 @@ def time(s: str) -> str:
     return (day(m[4]) + " " if m[4] else "") + clock
 
 
+def days(s: str) -> str:
+    """ "Friday 16 January has 2 votes, Saturday 17 January at 17:00" """
+    def one(m):
+        a, n, b = m[1].split()
+        h = int(m[2][:2]) if m[2] else 0
+        at = " " + time(f"{h % 12 or 12}:{m[2][3:]} {'AM' if h < 12 else 'PM'}") if m[2] else ""
+        return f"{_DAYS[a]}, {n} {_MONTHS[b]}{at}{f' को {m[3]} वोट' if m[3] else ''}"
+    return re.sub(rf"({_WDAY})(?: at (\d\d:\d\d))?(?: has (\d+) votes?)?", one, s).replace(" or ", " या ")
+
+
+def month(s: str) -> str:
+    a, y = s.split()
+    return f"{_MONTHS[a]} {y}"
+
+
+def goals(s: str) -> str:
+    return re.sub(r", (" + "|".join(_GOAL) + r")(?=, |$)", lambda m: ": " + _GOAL[m[1]], s)
+
+
 def length(s: str) -> str:
     for en, hi in ((r"hours?", "घंटे"), (r"minutes?", "मिनट"), (r"seconds?", "सेकंड")):
         s = re.sub(en, hi, s)
@@ -48,6 +70,8 @@ def listed(s: str) -> str:
     """ "dentist at 5:00 PM tomorrow, 10 minutes timer, 9 minutes left, and 2 more" """
     s = re.sub(rf", ({_LONG}) left", lambda m: f", {length(m[1])} बाकी", s)
     s = re.sub(rf"\b({_LONG}) timer", lambda m: f"{length(m[1])} का टाइमर", s)
+    s = re.sub(rf" until ({_DAY}|[A-Z][a-z]+ [A-Z][a-z]+ \d{{1,2}})(?=,|$)", lambda m: f" ({day(m[1])} तक)", s)
+    s = re.sub(r", every (week|month|year)$", lambda m: f", हर {_EVERY[m[1]]}", s)
     s = re.sub(rf" ({_DAY}) at ({_CLOCK})", lambda m: f" {day(m[1])} {time(m[2])}", s)
     s = re.sub(rf" at ({_TIME})", lambda m: " " + time(m[1]), s)
     s = re.sub(rf" ({_DAY})(?=,|$)", lambda m: " " + day(m[1]), s).replace(" all day", " पूरे दिन")
@@ -55,7 +79,7 @@ def listed(s: str) -> str:
     return re.sub(r"(^|, )(" + "|".join(_LABEL) + r")(?= )", lambda m: m[1] + _LABEL[m[2]], s)
 
 
-_OF = {"t": (_TIME, time), "d": (_LONG, length), "l": (".+?", listed), "n": (r"-?[\d,.]+", str), "y": (_DAY, day), "x": (".+?", str), "b": (".+?", lambda s: _LABEL.get(s, s)), "k": ("alarm|reminder|timer", _KIND.get), "s": (".+?", lambda s: _SKY.get(s.lower().strip(), s))}
+_OF = {"t": (_TIME, time), "d": (_LONG, length), "l": (".+?", listed), "n": (r"-?[\d,.]+", str), "y": (_DAY, day), "w": (rf"{_WDAY}.*?", days), "m": (r"(?:" + "|".join(_MONTHS) + r") \d{4}", month), "r": ("week|month|year", _EVERY.get), "g": (".+?, (?:" + "|".join(_GOAL) + ")", goals), "x": (".+?", str), "b": (".+?", lambda s: _LABEL.get(s, s)), "k": ("alarm|reminder|timer", _KIND.get), "s": (".+?", lambda s: _SKY.get(s.lower().strip(), s))}
 _RULES = """
 Volume muted.=आवाज़ बंद कर दी।
 Volume set to {n} percent.=आवाज़ {} प्रतिशत कर दी।
@@ -188,7 +212,7 @@ Which day do you mean?=कौन सा दिन?
 Which day and time do you mean?=कौन सा दिन और समय?
 That day is already over. Which date do you mean?=वह दिन निकल चुका है। कौन सी तारीख?
 Your calendar is full. Please delete some old events in the app.=आपका कैलेंडर भर गया है। ऐप में कुछ पुराने हटा दीजिए।
-Only the owner can do that. Say I am, your name, and then your PIN.=यह सिर्फ़ मालिक कर सकते हैं। कहिए I am, अपना नाम, और फिर PIN।
+Only the owner can do that. Say I am, your name, and then your PIN.=यह सिर्फ़ मालिक कर सकते हैं। पहले अपना नाम बताइए, फिर PIN।
 Please ask a parent to allow messages for you in the app.=मम्मी या पापा से कहिए कि ऐप में आपके लिए मैसेज चालू कर दें।
 Okay, I left it.=ठीक है, रहने दिया।
 Which {x}? {x}, or {x}?=कौन सा {}? {}, या {}?
@@ -207,7 +231,7 @@ I can’t help with that.=इसमें मदद नहीं की जा �
 That is something to talk about with a parent or another adult you trust.=इस बारे में मम्मी, पापा या किसी भरोसेमंद बड़े से बात कीजिए।
 Ordering groceries is not open yet. I can put it on your shopping list.=किराने का ऑर्डर अभी शुरू नहीं हुआ है। इसे शॉपिंग लिस्ट में जोड़ा जा सकता है।
 Please ask a parent to order. I can put it on the shopping list.=ऑर्डर के लिए मम्मी या पापा से कहिए। इसे शॉपिंग लिस्ट में जोड़ा जा सकता है।
-Say I am, your name, and your PIN, or look in the app.=कहिए I am, अपना नाम और PIN, या ऐप में देखिए।
+Say I am, your name, and your PIN, or look in the app.=पहले अपना नाम और PIN बताइए, या ऐप में देखिए।
 What shall I order?=क्या ऑर्डर करना है?
 Please confirm it on your phone.=अपने फ़ोन पर इसे पक्का कीजिए।
 The order is ready.=ऑर्डर तैयार है।
@@ -235,6 +259,127 @@ Instamart has none of that right now.=Instamart पर अभी यह नह�
 Instamart has no {x} right now.=Instamart पर अभी {} नहीं है।
 Swiggy is not answering right now. Please try again in a minute.=Swiggy से अभी जवाब नहीं आ रहा। एक मिनट में फिर कोशिश कीजिए।
 Swiggy is disconnected. Connect it again under Connected apps in the app.=Swiggy हट गया है। ऐप में Connected apps में फिर जोड़िए।
+Attention! Your alarm for Alarm is ringing now.=अलार्म बज रहा है।
+Attention! Your alarm for {x} is ringing now.={} का अलार्म बज रहा है।
+Attention! Your reminder for Reminder is ringing now.=याद दिलाने का समय हो गया है।
+Attention! Your reminder for {x} is ringing now.=याद दिलाना था: {}।
+Attention! Your timer for {d} timer is ringing now.={} का टाइमर पूरा हो गया।
+Attention! Your timer for {b} is ringing now.={} पूरा हो गया।
+It is time for {b}. Tell me when you have taken it.={} का समय हो गया है। लेने के बाद मुझे बताइए।
+Reminder, in {d}: {x}.={1}, {0} में शुरू है।
+Reminder, {l}.=याद दिलाना था: {}।
+Good morning, {x}!=सुप्रभात, {}!
+Good afternoon, {x}!=नमस्ते, {}!
+Good evening, {x}!=शुभ संध्या, {}!
+You have {n} reminder today.=आज {} रिमाइंडर है।
+You have {n} reminders today.=आज {} रिमाइंडर हैं।
+Say play my messages.=सुनने के लिए कहिए, मेरे मैसेज सुनाओ।
+How can I help?=बताइए, क्या मदद चाहिए?
+Goodbye! Say {x} whenever you need me.=अलविदा! ज़रूरत हो, तो {} कहिए।
+From {x}: {x}.={} का मैसेज: {}।
+Urgent, from {x}: {x}.=ज़रूरी, {} का मैसेज: {}।
+And {n} more.=और {} मैसेज बाकी हैं।
+Voice message from {x}.={} का वॉइस मैसेज।
+Voice message from {x} in {x}.={1} से {0} का वॉइस मैसेज।
+Urgent voice message from {x}.={} का ज़रूरी वॉइस मैसेज।
+Urgent voice message from {x} in {x}.={1} से {0} का ज़रूरी वॉइस मैसेज।
+A voice note from {x}, {m}.={} की आवाज़, {}।
+A video from {x}, {m}.={} का वीडियो, {}।
+Running routine {x}.={} रूटीन शुरू।
+Okay, I will not remember it.=ठीक है, इसे याद नहीं रखा जाएगा।
+I already know that.=यह पहले से याद है।
+Which song would you like me to play?=कौन सा गाना सुनना है?
+Sorry, I could not play that song.=माफ़ कीजिए, वह गाना नहीं चल पाया।
+Call from {x}.={} की कॉल है।
+Circle call in {x} from {x}.={} ग्रुप में {} की कॉल है।
+Say answer, or say decline.=उठाने के लिए हाँ कहिए, काटने के लिए नहीं।
+You missed a call from {x}.={} की कॉल छूट गई।
+Call ended.=कॉल ख़त्म।
+{x} left the call.={} कॉल से चले गए।
+{x} joined the call.={} कॉल में आ गए।
+Connected to {x}.={} से कॉल जुड़ गई।
+Connected. To hang up, say Harikson, and then end call.=कॉल जुड़ गई। काटने के लिए Harikson कहिए, फिर कॉल काटो।
+The line to {x} dropped. Please wait.={} से लाइन कट गई। थोड़ा रुकिए।
+You are back in the call.=आप फिर कॉल में हैं।
+{x} is back.={} वापस आ गए।
+Okay.=ठीक है।
+You are unmuted.=आपकी आवाज़ फिर जा रही है।
+You are muted. To talk again, say Harikson, and then unmute.=आप म्यूट हैं। फिर बोलने के लिए Harikson कहिए, फिर अनम्यूट।
+In a call you can say end call, mute, or unmute.=कॉल में आप कह सकते हैं: कॉल काटो, म्यूट या अनम्यूट।
+Your account cannot call other people right now. See Help in the app.=आपका अकाउंट अभी दूसरों को कॉल नहीं कर सकता। ऐप में Help देखिए।
+Your account cannot send messages to other people right now. See Help in the app.=आपका अकाउंट अभी दूसरों को मैसेज नहीं भेज सकता। ऐप में Help देखिए।
+Message for {x} saved. It will be delivered on {x}.={} के लिए मैसेज रख लिया। यह {} को पहुँचेगा।
+To message people outside, first say who you are and your PIN.=बाहर मैसेज भेजने के लिए पहले अपना नाम और PIN बोलिए।
+Nobody has answered. Please call 112 or a neighbour.=किसी ने जवाब नहीं दिया। 112 पर या पड़ोसी को कॉल कीजिए।
+Urgent for {x}. {x} needs help. Please open the Harikson app and call them.={} के लिए ज़रूरी। {} को मदद चाहिए। Harikson ऐप खोलिए और उन्हें कॉल कीजिए।
+{x}, what are your goals for today? Tell me up to three.={}, आज के आपके लक्ष्य क्या हैं? तीन तक बताइए।
+{x}, a small reminder: {n} of your goals are still open.={}, आपके {} लक्ष्य अभी बाकी हैं।
+{x}, how did your goals go today?={}, आज आपके लक्ष्य कैसे रहे?
+This week you finished {n} of {n}.=इस हफ़्ते {1} में से {0} पूरे हुए।
+Today: {g}.=आज: {}।
+You are not in any circle yet. Create or join one in the app.=आप अभी किसी ग्रुप में नहीं हैं। ऐप में ग्रुप बनाइए या जुड़िए।
+{x} has no memories in its vault yet.={} में अभी कोई याद नहीं है।
+{x} has no memories with captions yet. Add some in the app.={} में अभी लिखी हुई यादें नहीं हैं। ऐप में जोड़िए।
+Sorry, I could not tell the story right now.=माफ़ कीजिए, अभी कहानी नहीं सुना पाए।
+I found {n}: {l}.=कुल {} मिले: {}।
+Removed {l}, and every {r} after it.=हटा दिया: {}, और उसके बाद हर {} वाले भी।
+Your calendar is free in {n} days from {y}.={1} से {0} दिन आपका कैलेंडर खाली है।
+You have {n} in {n} days from {y}: {l}.={2} से {1} दिनों में आपके {0} काम हैं: {3}।
+What is the event called?=इसका नाम क्या है?
+It can repeat every week, month or year=यह हर हफ़्ते, महीने या साल दोहराया जा सकता है।
+The end must be after the start, and at most two months later=ख़त्म होने का समय शुरू के बाद होना चाहिए, ज़्यादा से ज़्यादा दो महीने बाद।
+A reminder can come up to four weeks before=रिमाइंडर चार हफ़्ते पहले तक लग सकता है।
+Join or create a circle in the app first.=पहले ऐप में ग्रुप बनाइए या जुड़िए।
+I could not find that circle.=वह ग्रुप नहीं मिला।
+Your account cannot post to circles right now. See Help in the app.=आपका अकाउंट अभी ग्रुप में नहीं लिख सकता। ऐप में Help देखिए।
+With which circle? You have {x}.=किस ग्रुप के साथ? आपके ग्रुप: {}।
+Please give at least two possible days that are still to come.=आने वाले कम से कम दो दिन बताइए।
+I asked {n} person in {x} to vote: {w}. Voting is open for a week.={1} में {0} व्यक्ति से वोट माँगा है: {2}। वोट एक हफ़्ते तक दे सकते हैं।
+I asked {n} people in {x} to vote: {w}. Voting is open for a week.={1} में {0} लोगों से वोट माँगा है: {2}। वोट एक हफ़्ते तक दे सकते हैं।
+There is no reunion plan yet. Say, plan a reunion, with the circle and two or more days.=अभी मिलने का कोई प्लान नहीं है। ग्रुप का नाम और दो या ज़्यादा दिन बताकर कहिए, मिलने का प्लान बनाओ।
+The {x} reunion is on {w}.={} का मिलना {} को है।
+The {x} reunion in {x} is on {w}.={} का मिलना {} में {} को है।
+Nobody has voted yet on the {x} reunion. The days are {w}.={} के मिलने पर अभी किसी ने वोट नहीं दिया। दिन हैं: {}।
+For the {x} reunion: {w}.={} के मिलने के लिए: {}।
+For the {x} reunion in {x}: {w}.={1} में {0} के मिलने के लिए: {2}।
+{w} is leading.={} सबसे आगे है।
+{n} still to vote.={} लोगों का वोट बाकी है।
+That reunion is already fixed for {w}.=वह मिलना {} के लिए तय हो चुका है।
+Voting on that reunion is over.=उसकी वोटिंग ख़त्म हो चुकी है।
+The days to choose from are {w}.=इनमें से दिन चुनिए: {}।
+Your vote for {w} is in.={} के लिए आपका वोट मिल गया।
+Only the person who planned it or a circle admin can fix the day.=दिन सिर्फ़ प्लान बनाने वाले या ग्रुप के एडमिन तय कर सकते हैं।
+That day is not possible.=वह दिन नहीं हो सकता।
+There is no clear winner. Which day should it be?=किसी एक दिन को सबसे ज़्यादा वोट नहीं मिले। कौन सा दिन रखें?
+The winning day has passed. Which day should it be?=जीता हुआ दिन निकल चुका है। कौन सा दिन रखें?
+Done. {x} reunion on {w}.=तय हो गया। {} का मिलना, {}।
+Done. {x} reunion in {x} on {w}.=तय हो गया। {} का मिलना {} में, {}।
+I told everyone.=सबको बता दिया।
+I told everyone and will remind you all the evening before.=सबको बता दिया, और एक शाम पहले सबको याद दिलाया जाएगा।
+I am planning a reunion for {x}: {w}. To vote, tell your robot which day suits you, or use the app.={} के मिलने का प्लान बन रहा है: {}। वोट के लिए अपने रोबोट को बताइए कि कौन सा दिन ठीक है, या ऐप में वोट दीजिए।
+I am planning a reunion in {x} for {x}: {w}. To vote, tell your robot which day suits you, or use the app.={0} में {1} के मिलने का प्लान बन रहा है: {2}। वोट के लिए अपने रोबोट को बताइए कि कौन सा दिन ठीक है, या ऐप में वोट दीजिए।
+It is fixed: {x} reunion on {w}.=तय हो गया: {} का मिलना, {}।
+It is fixed: {x} reunion in {x} on {w}.=तय हो गया: {} का मिलना {} में, {}।
+Reminder: tomorrow is the {x} reunion on {w}.=कल {} का मिलना है, {}।
+Reminder: tomorrow is the {x} reunion in {x} on {w}.=कल {} का मिलना {} में है, {}।
+That was a lot of orders. Please use the Swiggy app for now.=बहुत सारे ऑर्डर हो गए। अभी Swiggy ऐप से कीजिए।
+Next time, say I am, your name, and your PIN first, then I can finish it here.=अगली बार पहले अपना नाम और PIN बताइए, फिर ऑर्डर यहीं पूरा हो जाएगा।
+Instamart delivers within minutes, so I can’t order ahead.=Instamart कुछ मिनटों में सामान लाता है, इसलिए पहले से ऑर्डर नहीं हो सकता।
+Instamart is not delivering to your address “{x}” right now. It may be closed at this hour. Try again later, or choose another address under Connected apps.=Instamart अभी आपके पते “{}” पर सामान नहीं ला रहा। शायद इस समय बंद है। बाद में कोशिश कीजिए, या Connected apps में दूसरा पता चुनिए।
+The cart is for another address. Choose the address again under Connected apps.=कार्ट किसी और पते का है। Connected apps में पता फिर चुनिए।
+Instamart can’t bring all of this to your address right now.=Instamart अभी यह सारा सामान आपके पते पर नहीं ला सकता।
+Instamart needs an order of at least {x}. What else shall I add?=Instamart पर कम से कम {} का ऑर्डर चाहिए। और क्या जोड़ना है?
+That is over your limit of {x} a day. You can change it under Connected apps.=यह दिन की आपकी सीमा {} से ज़्यादा है। Connected apps में इसे बदल सकते हैं।
+Cash on delivery isn’t possible for this order. It is ready in the cart of your Swiggy app, where you can pay.=इस ऑर्डर में सामान मिलने पर पैसे नहीं दे सकते। यह आपके Swiggy ऐप के कार्ट में तैयार है, वहाँ पैसे दे सकते हैं।
+I found no {x} for {x}. The closest is {x}.={1} में {0} नहीं मिला। सबसे पास का दाम {2} है।
+I have no other one to offer.=दिखाने के लिए और कोई नहीं है।
+That order is no longer waiting. Please ask for it again.=वह ऑर्डर अब नहीं रुका है। फिर से कहिए।
+That order has changed. Please look again.=वह ऑर्डर बदल गया है। फिर से देख लीजिए।
+Swiggy did not answer, and the address is not in your list. Please try again.=Swiggy से जवाब नहीं आया, और पता आपकी लिस्ट में नहीं है। फिर कोशिश कीजिए।
+That address is not in your Swiggy account any more.=वह पता अब आपके Swiggy अकाउंट में नहीं है।
+Instamart says: {x}=Instamart का कहना है: {}
+Your Instamart order: {x}.=आपका Instamart ऑर्डर: {}।
+Arriving in {x}.={} में पहुँचेगा।
 I am really sorry you feel this way. You are not alone. Please talk to somebody now. You can call Tele MANAS on 14416, free, day and night. If you are in danger, call 112. Is there somebody near you who you trust?=मुझे दुख है कि आप ऐसा महसूस कर रहे हैं। आप अकेले नहीं हैं। अभी किसी से बात कीजिए। Tele MANAS को 14416 पर कॉल कर सकते हैं, मुफ़्त, दिन-रात। ख़तरा हो, तो 112 पर कॉल कीजिए। क्या आपके पास कोई है जिस पर आपको भरोसा है?
 I am sorry. This is not your fault, and it is good that you said it. Please tell an adult you trust. You can also call Childline on 1098, free, day and night. If you are in danger now, call 112.=मुझे दुख है। इसमें तुम्हारी कोई ग़लती नहीं है, और अच्छा किया कि बताया। किसी भरोसेमंद बड़े को बताओ। Childline को 1098 पर भी कॉल कर सकते हो, मुफ़्त, दिन-रात। अभी ख़तरा हो, तो 112 पर कॉल करो।
 """.strip().splitlines()
@@ -245,18 +390,18 @@ def _rule(line: str):
     parts = re.split(r"\{(\w)\}", en)
     kinds = [_OF[k] for k in parts[1::2]]
     pat = re.escape(parts[0]) + "".join(f"({_OF[k][0]})" + re.escape(rest) for k, rest in zip(parts[1::2], parts[2::2]))
-    return re.compile(pat, re.S), [f for _, f in kinds], hi, len(re.split(r"(?<=[.!?]) +", en))
+    return re.compile(pat, re.S), [f for _, f in kinds], hi, len(re.split(r"(?<=[.!?]) +", en)), len(re.sub(r"\{\w\}", "", en))
 
 
-# rules with fewer open places first, so an exact sentence is never taken by a loose one
-_READY = sorted((_rule(x) for x in _RULES), key=lambda r: (r[0].pattern.count("(.+?)"), len(r[1]), -len(r[0].pattern)))
+# rules with fewer open places first, then those with more fixed words, so an exact sentence is never taken by a loose one
+_READY = sorted((_rule(x) for x in _RULES), key=lambda r: (r[0].pattern.count("(.+?)"), -r[4]))
 
 
 _END = re.compile(r"(?<=[.!?।]) +")
 
 
 def _one(s: str, sentences: int = 0) -> str:
-    for pat, change, hi, n in _READY:
+    for pat, change, hi, n, _ in _READY:
         if (not sentences or n == sentences) and (m := pat.fullmatch(s)):
             return hi.format(*(f(g) for f, g in zip(change, m.groups())))
     return ""
@@ -271,9 +416,24 @@ def _next(rest: list[str]) -> tuple[str, int]:
     return rest[0], 1
 
 
+# What a person wrote is said as they wrote it: only our words before it change
+_THEIRS = [(re.compile(p, re.S), hi) for p, hi in (
+    (r"Message from ([^:]+?) in ([^:]+?): (.*)", "{1} से {0} का मैसेज: {2}"), (r"Message from ([^:]+?): (.*)", "{0} का मैसेज: {1}"),
+    (rf"A note from (.+?), ({_OF['m'][0]})\. (.*)", "{0} का नोट, {1}। {2}"), (rf"A photo from (.+?), ({_OF['m'][0]})\. (.*)", "{0} की फ़ोटो, {1}। {2}"),
+    (r"On ([A-Z][a-z]+ \d+) you said: (.*?)\. And I answered: (.*)", "{0} को आपने कहा था: {1}। और जवाब था: {2}"))]
+
+
 def say(text: str) -> str:
     if not text or not re.search("[A-Za-z]", text):
         return text
+    for pat, hi in _THEIRS:
+        if m := pat.fullmatch(text.strip()):
+            g = [month(x) if re.fullmatch(_OF["m"][0], x) else x for x in m.groups()]
+            if " reunion" in g[-1]:
+                g[-1] = _one(g[-1]) or g[-1]  # our own words, sent to a group
+            if text.startswith("On "):
+                g[0] = f"{g[0].split()[1]} {_MONTHS[g[0].split()[0]]}"
+            return hi.format(*g)
     out, rest = [], _END.split(text.strip())
     while rest:
         hi, n = _next(rest)

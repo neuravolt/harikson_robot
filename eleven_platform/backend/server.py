@@ -442,7 +442,7 @@ def spoken(text: str, tenant: dict) -> str:
 
 
 def _speaks(tenant: dict) -> str:
-    return ("Always reply in natural, simple spoken Hindi written in Devanagari script (English words people normally say in English may stay). Names of screens and buttons in the app stay in English letters: My devices "
+    return ("Always reply in natural, simple spoken Hindi written in Devanagari script (English words people normally say in English may stay). "
             if speech.language(tenant.get("tts_voice", "")) == "hi-IN" else "Always reply in simple, natural English ")
 
 
@@ -468,6 +468,7 @@ def _system_prompt(tenant: dict, volume: int | None = None) -> str:
         f"You are {tenant.get('robot_name') or 'Harikson'}, a warm natural voice assistant like Alexa. Current local time in India: {now_str}, which is {datetime.now(ZoneInfo('UTC')):%H:%M} UTC: work out the time in other places from it.{extra} "
         + _speaks(tenant)
         + "in 1 to 2 short spoken sentences with no markdown or symbols. "
+        "Names of screens and buttons in the app always stay in English letters, also inside a Hindi sentence: write My devices, never माय डिवाइसेज़. "
         "They may write or speak English, Hindi, or Hindi in English letters, and speech is sometimes heard wrong: go by the likely meaning. "
         "Use conversation history to understand follow-up questions and pronouns. "
         "Use the tools for alarms, reminders, timers, volume, lists, smart home devices, hand gestures, live weather "
@@ -991,9 +992,8 @@ async def do_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict) 
         about = f"{c['name']}" + (f", {c['college']} {c['batch']} batch of {c['grad_year']}" if c["kind"] == "graduation" else "")
         try:
             prompt = (f"Tell a warm spoken story (under 120 words, no lists) of the group {about} "
-                      "from these shared memories, in time order, naming who shared what.")
-            story = await asyncio.to_thread(lambda: "".join(x for x in llm.stream_reply(
-                llm_config(), prompt, [{"role": "user", "content": "\n".join(lines)}]) if isinstance(x, str)))
+                      "from these shared memories, in time order, naming who shared what. Do not invent events or people. " + _speaks(ten).strip() + ". Translate the memories into that language, do not only spell them in its letters.")
+            story = await asyncio.to_thread(llm.whole, llm_config(), prompt, [{"role": "user", "content": "\n".join(lines)}])
         except Exception as exc:
             log.error("circle story failed: %s", exc)
             return "Sorry, I could not tell the story right now."
@@ -1068,22 +1068,35 @@ def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict,
         if brain.needs_weather(user_text):
             tools = [{**t, "must": True} if t["name"] == "get_weather" else t for t in tools]
         system = _system_prompt(tenant, volume)
-        for delta in llm.quick_reply(cfg, system, turns, tools):
-            if isinstance(delta, dict):
-                if buf.strip():
-                    put(buf.strip())
+        for last in (False, True):
+            buf, sent = "", False
+            try:
+                for delta in llm.quick_reply(cfg, system, turns, tools):
+                    if isinstance(delta, dict):
+                        if buf.strip():
+                            put(buf.strip())
+                        buf = ""
+                        put(delta)
+                        sent = True
+                        continue
+                    buf += delta
+                    while True:
+                        m = re.match(r"^(.*?[.!?।](?:\s+|$))(.*)$", buf, flags=re.S)
+                        if not m:
+                            break
+                        s = m.group(1).strip()
+                        buf = m.group(2)
+                        if s:
+                            put(s)
+                            sent = True
+                break
+            except llm.Broke as exc:  # no half sentences: ask again, or end with the last full one
+                log.warning("answer broke off: %s", exc)
                 buf = ""
-                put(delta)
-                continue
-            buf += delta
-            while True:
-                m = re.match(r"^(.*?[.!?।](?:\s+|$))(.*)$", buf, flags=re.S)
-                if not m:
+                if sent:
                     break
-                s = m.group(1).strip()
-                buf = m.group(2)
-                if s:
-                    put(s)
+                if last:
+                    raise
         if buf.strip():
             put(buf.strip())
     except Unfit:
@@ -1104,7 +1117,7 @@ async def answer_from(facts: list[str], question: str, history: list[dict], ten:
               "If it does not have what they asked, say what you do know. " + AI_SAFETY)
     turns = [{"role": r, "content": h[k]} for h in history[-2:] for r, k in (("user", "user_text"), ("assistant", "reply_text"))] + [{"role": "user", "content": question}]
     try:
-        text = await asyncio.to_thread(lambda: "".join(x for x in llm.quick_reply(llm_config(), system, turns) if isinstance(x, str)).strip())
+        text = await asyncio.to_thread(llm.whole, llm_config(), system, turns)
     except Exception as exc:
         log.error("answer from the weather failed: %s", llm.explain(exc))
         return said
@@ -1210,12 +1223,13 @@ async def push_alarms(device_id: str) -> None:
         log.warning("alarm list to %s failed: %s", device_id, exc)
 
 
-async def push_tts_to_device(device_id: str, text: str, gesture: str | None = None, follow_up: bool = False, message: bool = False) -> bool:
+async def push_tts_to_device(device_id: str, text: str, gesture: str | None = None, follow_up: bool = False, message: bool = False, as_is: bool = False) -> bool:
+    """as_is: somebody's own words, or words already in their language."""
     entry = ACTIVE_DEVICES.get(device_id)
     if not entry:
         return False
     if device_id in IN_CALL:  # an alarm during a call
-        return await call_say(device_id, text, cid=IN_CALL[device_id])
+        return await call_say(device_id, text, cid=IN_CALL[device_id], as_is=as_is)
     ws: WebSocket = entry["ws"]
     state: dict = entry["state"]
     usage.TENANT.set(state["tenant_id"])
@@ -1225,10 +1239,10 @@ async def push_tts_to_device(device_id: str, text: str, gesture: str | None = No
     # One sentence at a time: two overlapping ones would end each other, and a call could lose its open mic
     async with state.setdefault("say", asyncio.Lock()):
         turn = state["turn"] = (state.get("turn") or 0) + 1000
-        pcm = await tts_pcm_async(text, ten["tts_voice"])
+        pcm = await tts_pcm_async(text if as_is else spoken(text, ten), ten["tts_voice"])
         await send_pcm_turn(ws, turn, pcm, state, follow_up=follow_up, plain=True)
     if device_id in IN_CALL:  # cut short by a call: a message waits until it is over, an alarm is said again now
-        return False if message else await call_say(device_id, text, cid=IN_CALL[device_id])
+        return False if message else await call_say(device_id, text, cid=IN_CALL[device_id], as_is=as_is)
     return True
 
 
@@ -1683,7 +1697,7 @@ async def call_send(did: str, obj: dict) -> None:
             pass  # the link is closing; the grace period handles it
 
 
-async def call_say(did: str, text: str = "", follow_up: bool = True, cid: str = "", ring: dict | None = None) -> bool:
+async def call_say(did: str, text: str = "", follow_up: bool = True, cid: str = "", ring: dict | None = None, as_is: bool = False) -> bool:
     """Speak on a robot whose mic may be open. A listening robot only accepts its current turn number, so that is
     reused, and tried again if the robot opened a new turn meanwhile. cid: only while it is still in that call; ring: only while that robot still rings.
     await this from the robot's own reply task."""
@@ -1695,7 +1709,8 @@ async def call_say(did: str, text: str = "", follow_up: bool = True, cid: str = 
         pcm = b""
         if text:
             usage.TENANT.set(state["tenant_id"])
-            pcm = await tts_pcm_async(text, (db.get_tenant_by_id(state["tenant_id"]) or {}).get("tts_voice") or "en-IN-NeerjaNeural")
+            ten = db.get_tenant_by_id(state["tenant_id"]) or {}
+            pcm = await tts_pcm_async(text if as_is else spoken(text, ten), ten.get("tts_voice") or "en-IN-NeerjaNeural")
         pcm = pcm or CALL_TONE  # no speech service: a tone still opens the mic
         for _ in range(4):
             t0 = time.monotonic()
@@ -2097,7 +2112,7 @@ async def call_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str, state: di
                 say = "In a call you can say end call, mute, or unmute."
         if state["turn"] == turn:
             if say:
-                await send_pcm_turn(ws, turn, await tts_pcm_async(say, (db.get_tenant_by_id(state["tenant_id"]) or {}).get("tts_voice") or ""), state, follow_up=follow)
+                await send_pcm_turn(ws, turn, await tts_pcm_async(spoken(say, ten), ten.get("tts_voice") or ""), state, follow_up=follow)
             else:
                 await ws.send_text(json.dumps({"type": "turn_end", "turn": turn, "follow_up": True}))
     finally:
@@ -2209,14 +2224,14 @@ async def run_routine_actions(routine: dict) -> None:
         elif atype == "weather":
             w = await asyncio.to_thread(fetch_weather_sync, "weather", ten["home_city"])
             if w:
-                speech_parts.append(w)
+                speech_parts.append(spoken(w, ten))
         elif atype == "smart_home":
             sid = act.get("smart_id")
             sd = db.smart_device(tid, sid) if sid else None
             if sd:
                 await set_power(sd, bool(act.get("on", True)))
     if speech_parts or gesture:
-        await push_tts_to_device(did, " ".join(speech_parts) or f"Running routine {routine['name']}.", gesture=gesture, follow_up=False)
+        await push_tts_to_device(did, " ".join(speech_parts) or spoken(f"Running routine {routine['name']}.", ten), gesture=gesture, follow_up=False, as_is=True)
 
 
 HEALTH = {"started": time.time(), "tick": 0.0}
@@ -4155,7 +4170,7 @@ async def api_control_device(device_id: str, body: ControlBody, ten: dict = Depe
         if body.gesture:
             await ws.send_text(json.dumps({"type": "gesture", "name": body.gesture, "arm": "right"}))
         if body.speak:
-            await push_tts_to_device(device_id, body.speak, gesture=body.gesture)
+            await push_tts_to_device(device_id, body.speak, gesture=body.gesture, as_is=True)
     return {"device": public(dev), "delivered": bool(entry)}
 
 
@@ -5240,11 +5255,11 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
             say = ("Okay, I will remember that." if db.add_memory(tid, fact, profile_id=pid) else "I already know that.") if yes \
                 else "Okay, I will not remember it."
             db.add_conversation(tid, did, text, say, "memory", pid)
-            await send_pcm_turn(ws, turn, await tts_pcm_async(say, voice), state, follow_up=True)
+            await send_pcm_turn(ws, turn, await tts_pcm_async(spoken(say, ten), voice), state, follow_up=True)
             return
     if norm in GREETING_WORDS and not state["awaiting_song"]:
         await ws.send_text(json.dumps({"type": "gesture", "name": "wave", "arm": "right"}))
-        await send_pcm_turn(ws, turn, await tts_pcm_async(greeting_for(ten), voice), state, follow_up=True)
+        await send_pcm_turn(ws, turn, await tts_pcm_async(spoken(greeting_for(ten), ten), voice), state, follow_up=True)
         return
 
     question = re.sub(
@@ -5257,20 +5272,20 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
     if q_norm in GOODBYE_PHRASES:
         state["awaiting_song"] = False
         await ws.send_text(json.dumps({"type": "gesture", "name": "wave", "arm": "right"}))
-        await send_pcm_turn(ws, turn, await tts_pcm_async(f"Goodbye! Say {me_name} whenever you need me.", voice), state, follow_up=False)
+        await send_pcm_turn(ws, turn, await tts_pcm_async(spoken(f"Goodbye! Say {me_name} whenever you need me.", ten), voice), state, follow_up=False)
         return
 
     song = None
     if not settings.get("F_MUSIC") and (state["awaiting_song"] or q_norm in GENERIC_PLAY_PHRASES or _extract_song_query(question) is not None):
         state["awaiting_song"] = False
-        await send_pcm_turn(ws, turn, await tts_pcm_async(settings.get("F_OFF_TEXT"), voice), state, follow_up=True)
+        await send_pcm_turn(ws, turn, await tts_pcm_async(spoken(settings.get("F_OFF_TEXT"), ten), voice), state, follow_up=True)
         return
     if state["awaiting_song"]:
         state["awaiting_song"] = False
         song = re.sub(r"^(?:please\s+)?play\s+", "", question, flags=re.I).strip() or question
     elif q_norm in GENERIC_PLAY_PHRASES or _extract_song_query(question) == "":
         state["awaiting_song"] = True
-        await send_pcm_turn(ws, turn, await tts_pcm_async(ASK_SONG_TEXT, voice), state, follow_up=True)
+        await send_pcm_turn(ws, turn, await tts_pcm_async(spoken(ASK_SONG_TEXT, ten), voice), state, follow_up=True)
         return
     else:
         song = _extract_song_query(question)
@@ -5279,7 +5294,7 @@ async def process_device_turn(ws: WebSocket, turn: int, pcm: bytes, reason: str,
         db.add_conversation(tid, did, question, f"Playing {song} on YouTube.", "music", pid)
         url = await asyncio.to_thread(resolve_youtube_audio_url_sync, song)
         if not url:
-            await send_pcm_turn(ws, turn, await tts_pcm_async("Sorry, I could not play that song.", voice), state, follow_up=True)
+            await send_pcm_turn(ws, turn, await tts_pcm_async(spoken("Sorry, I could not play that song.", ten), voice), state, follow_up=True)
             return
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-loglevel", "error", "-user_agent", "Mozilla/5.0",
@@ -5852,7 +5867,7 @@ async def api_chat(body: ChatBody, ten: dict = Depends(get_home)):
         ORDER_ASKED[ten["account"]] = state["order"]
         return {"reply": reply, "did": used, "choose": order_choices(state), "card": order_card(ten["account"], state)}
     if not body.private and not brain.care(text) and not {"calendar_events", "order_groceries", "grocery_status"} & set(used) and online and did not in IN_CALL and not in_quiet_hours(ten):
-        asyncio.create_task(push_tts_to_device(did, reply))
+        asyncio.create_task(push_tts_to_device(did, reply, as_is=True))
     if state.get("which"):
         WHICH[ten["account"]] = state["which"]
         return {"reply": reply, "did": [], "choose": [o["label"] for o in state["which"]["options"][:4]]}

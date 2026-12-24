@@ -409,6 +409,30 @@ assert list(llm.stream_reply({"provider": "openai"}, "s", [], server.TOOLS)) == 
 llm.HTTP.post = lambda *a, **k: FakeResp([
     'data: {"candidates":[{"content":{"parts":[{"text":"Sure. "},{"functionCall":{"name":"gesture","args":{"name":"wave"}}}]}}]}'])
 assert list(llm.stream_reply({"provider": "gemini"}, "s", [], server.TOOLS)) == ["Sure. ", {"tool": "gesture", "args": {"name": "wave"}}]
+# Google can break off in the middle of an answer: it is asked again, or ends with the last full sentence. Never half a sentence
+chunk = lambda t: "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": t}]}}]})  # noqa: E731
+BUSY = 'data: {"error": {"code": 503, "message": "high demand"}}'
+
+
+def answers(*tries):
+    left, keep = list(tries), (llm.HTTP.post, server.llm, server.llm_config)
+    llm.HTTP.post = lambda *a, **k: FakeResp(left.pop(0)); server.llm = llm; server.llm_config = lambda: {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+
+    async def go():
+        q_, out = asyncio.Queue(), []
+        await asyncio.to_thread(server.stream_llm_sentences_sync, "tell me about the sea", [], boss, q_, asyncio.get_running_loop())
+        while (x := await q_.get()) is not None: out.append(x)
+        return out
+    try: return asyncio.run(go())
+    finally: llm.HTTP.post, server.llm, server.llm_config = keep
+
+
+assert answers([chunk("The sea is"), BUSY], [chunk("The sea is big.")]) == ["The sea is big."]
+assert answers([chunk("The sea is big. It is al"), BUSY]) == ["The sea is big."]
+assert answers([chunk("The sea"), BUSY], [chunk("The"), BUSY]) == [server.AI_DOWN]
+post = llm.HTTP.post; two = [[chunk("Once upon a"), BUSY], [chunk("Once upon a time.")]]; llm.HTTP.post = lambda *a, **k: FakeResp(two.pop(0))
+assert llm.whole({"provider": "gemini", "model": "gemini-3.5-flash-lite"}, "s", []) == "Once upon a time."
+llm.HTTP.post = post
 sent, plain_post = [], llm.HTTP.post
 llm.HTTP.post = lambda *a, **k: sent.append(k["json"]) or plain_post()
 must = [{**t, "must": True} if t["name"] == "get_weather" else t for t in server.TOOLS]

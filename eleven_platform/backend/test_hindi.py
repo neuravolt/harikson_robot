@@ -27,4 +27,49 @@ assert "14416" in hindi.say(brain.CARE) and "112" in hindi.say(brain.CARE) and "
 o = {"items": [{"quantity": 2, "name": "Amul Milk 500 ml", "own": False}, {"quantity": 1, "name": "Bread", "own": True}], "total": 107, "missing": ["Kinley"], "note": "", "stop": "", "address": "Home, 12 M.G. Road"}
 assert hindi.say(swiggy.ask(o)) == f"Instamart से: 2 Amul Milk 500 ml। कार्ट में पहले से: 1 Bread। कुल {swiggy.money(107)}। Kinley नहीं मिला। पैसे सामान मिलने पर देने हैं, पता Home, 12 M.G. Road। क्या ऑर्डर कर दूँ?", hindi.say(swiggy.ask(o))
 assert server.spoken("Cancelled.", {"tts_voice": "hi-IN-SwaraNeural"}) == "हटा दिया।" and server.spoken("Cancelled.", {"tts_voice": "en-IN-NeerjaNeural"}) == "Cancelled."
+# What the robot says by itself, and reunions
+for en, hi in {
+    "Attention! Your alarm for Alarm is ringing now.": "अलार्म बज रहा है।", "Attention! Your reminder for call mummy is ringing now.": "याद दिलाना था: call mummy।", "Attention! Your timer for 10 minutes timer is ringing now.": "10 मिनट का टाइमर पूरा हो गया।",
+    "It is time for BP tablet. Tell me when you have taken it.": "BP tablet का समय हो गया है। लेने के बाद मुझे बताइए।", "Reminder, in 30 minutes: Puja.": "Puja, 30 मिनट में शुरू है।", "Reminder, Puja today at 6 PM.": "याद दिलाना था: Puja आज शाम 6 बजे।",
+    "Good morning, Ravi! You have 2 reminders today. You have 1 new message. Say play my messages. How can I help?": "सुप्रभात, Ravi! आज 2 रिमाइंडर हैं। आपका 1 नया मैसेज है। सुनने के लिए कहिए, मेरे मैसेज सुनाओ। बताइए, क्या मदद चाहिए?",
+    "Call from Priya. Say answer, or say decline.": "Priya की कॉल है। उठाने के लिए हाँ कहिए, काटने के लिए नहीं।", "Neha, how did your goals go today? This week you finished 3 of 5.": "Neha, आज आपके लक्ष्य कैसे रहे? इस हफ़्ते 5 में से 3 पूरे हुए।",
+    "Today: gym, done, call bank, open.": "आज: gym: हो गया, call bank: बाकी।", "Saved: Mummy ka birthday on Friday March 5, every year. I will remind you that morning.": "लिख लिया: Mummy ka birthday शुक्रवार, 5 मार्च को, हर साल। उस सुबह याद दिलाया जाएगा।",
+    "Removed Yoga tomorrow at 6 AM, and every week after it.": "हटा दिया: Yoga कल सुबह 6 बजे, और उसके बाद हर हफ़्ते वाले भी।",
+    "I asked 3 people in College Gang to vote: Friday 15 January or Saturday 16 January. Voting is open for a week.": "College Gang में 3 लोगों से वोट माँगा है: शुक्रवार, 15 जनवरी या शनिवार, 16 जनवरी। वोट एक हफ़्ते तक दे सकते हैं।",
+    "For the Gang reunion in Goa: Friday 15 January has 2 votes, Saturday 16 January has 1 vote. Friday 15 January is leading. 2 still to vote.": "Goa में Gang के मिलने के लिए: शुक्रवार, 15 जनवरी को 2 वोट, शनिवार, 16 जनवरी को 1 वोट। शुक्रवार, 15 जनवरी सबसे आगे है। 2 लोगों का वोट बाकी है।",
+    "Done. Gang reunion in Goa on Friday 15 January at 17:00. I told everyone and will remind you all the evening before.": "तय हो गया। Gang का मिलना Goa में, शुक्रवार, 15 जनवरी शाम 5 बजे। सबको बता दिया, और एक शाम पहले सबको याद दिलाया जाएगा।",
+    # a person's own words stay as they are
+    "Message from Ravi: Cancelled. Timer set for 5 minutes.": "Ravi का मैसेज: Cancelled. Timer set for 5 minutes.", "Message from Ravi in College Gang: Dinner at 8": "College Gang से Ravi का मैसेज: Dinner at 8",
+    "A photo from Neha, March 2024. Cancelled.": "Neha की फ़ोटो, मार्च 2024। Cancelled.", "On December 5 you said: Alarm set. Okay. And I answered: Okay.": "5 दिसंबर को आपने कहा था: Alarm set. Okay। और जवाब था: Okay.",
+}.items():
+    assert hindi.say(en) == hi, (en, hindi.say(en))
+assert "मिलने का प्लान बन रहा है" in hindi.say("Message from Ravi in Gang: I am planning a reunion in Goa for Gang: Friday 15 January or Saturday 16 January. To vote, tell your robot which day suits you, or use the app.")
+import ast  # noqa: E402
+import time  # noqa: E402
+t0 = time.time(); [hindi.say("Reunion for the big family in Goa. " * 25 + "on: at, in? ") for _ in range(5)]; assert time.time() - t0 < 1, "slow"
+# Every fixed sentence our tools can say has its Hindi: a new one in English is caught here
+FUNCS = {"do_tool", "answer_which", "answer_order", "order_tool", "goals_tool", "reunion_tool", "send_robot_message", "start_call", "call_again", "calendar_tool", "event_tool", "profile_refuses", "call_turn", "sos_tick"}
+left = set()
+for fn in ast.walk(ast.parse(open(server.__file__).read())):
+    if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef) and fn.name in FUNCS:
+        parts = {id(v) for n in ast.walk(fn) if isinstance(n, ast.JoinedStr) for v in n.values} | {id(fn.body[0].value) if isinstance(fn.body[0], ast.Expr) else 0}
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in parts and re.fullmatch(r"[A-Z][^{}%]* [^{}%]*[.?!]", n.value) and re.search(r"\b(?:the|you|your|is|are|to|not|I|it)\b", hindi.say(n.value)):
+                left.add(n.value)
+left -= {"Answer on your robot or in the app.", "Someone at your robot asked for groceries. Open to see it and decide.", "Tap to say you are on it."}  # on the phone, in English like the app
+assert not left, left
+# The robot itself: alarms, calls and messages come out in the language of its voice, a person's typed words unchanged
+import asyncio  # noqa: E402
+from unittest import mock  # noqa: E402
+heard = []
+
+
+async def _tts(text, voice=""): heard.append(text); return b"x"
+async def _turn(*a, **k): pass
+for voice in ("hi-IN-SwaraNeural", "en-IN-NeerjaNeural"):
+    with mock.patch.multiple(server, tts_pcm_async=_tts, send_pcm_turn=_turn), mock.patch.object(server.db, "get_tenant_by_id", lambda t: {"tts_voice": voice}), \
+            mock.patch.dict(server.ACTIVE_DEVICES, {"R": {"ws": None, "state": {"tenant_id": "t", "device_id": "R"}}}):
+        for text, own in (("Attention! Your alarm for Alarm is ringing now.", False), ("Cancelled.", True)):
+            asyncio.run(server.push_tts_to_device("R", text, as_is=own))
+assert heard == ["अलार्म बज रहा है।", "Cancelled.", "Attention! Your alarm for Alarm is ringing now.", "Cancelled."], heard
 print("all Hindi checks passed")
