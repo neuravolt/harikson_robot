@@ -14,6 +14,7 @@ import edge_tts
 import requests
 import speech_recognition as sr
 
+import settings
 import usage
 
 log = logging.getLogger("harikson")
@@ -28,7 +29,7 @@ HTTP = requests.Session()
 
 def key_set(provider: str) -> bool:
     env = KEY_ENV.get(provider)
-    return True if env is None else bool(os.environ.get(env))
+    return True if env is None else bool(settings.get(env))
 
 
 def language(voice: str) -> str:
@@ -60,7 +61,7 @@ def _deepgram(wav: bytes, lang: str) -> str:
         "https://api.deepgram.com/v1/listen",
         params={"model": os.environ.get("DEEPGRAM_MODEL", "nova-2"), "language": "hi" if lang == "hi-IN" else lang,
                 "smart_format": "true"},
-        headers={"Authorization": f"Token {os.environ['DEEPGRAM_API_KEY']}", "Content-Type": "audio/wav"},
+        headers={"Authorization": f"Token {settings.get('DEEPGRAM_API_KEY')}", "Content-Type": "audio/wav"},
         data=wav, timeout=10,
     )
     r.raise_for_status()
@@ -70,7 +71,7 @@ def _deepgram(wav: bytes, lang: str) -> str:
 def _openai_stt(wav: bytes, lang: str) -> str:
     r = HTTP.post(
         "https://api.openai.com/v1/audio/transcriptions",
-        headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
+        headers={"Authorization": f"Bearer {settings.get('OPENAI_API_KEY')}"},
         files={"file": ("speech.wav", wav, "audio/wav")},
         data={"model": os.environ.get("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe"), "language": lang[:2]},
         timeout=15,
@@ -114,7 +115,7 @@ async def _openai_mp3(text: str, openai_voice: str, lang: str):
         try:
             with HTTP.post(
                 "https://api.openai.com/v1/audio/speech",
-                headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
+                headers={"Authorization": f"Bearer {settings.get('OPENAI_API_KEY')}"},
                 json={"model": os.environ.get("OPENAI_TTS_MODEL", "gpt-4o-mini-tts"), "voice": openai_voice,
                       "input": text, "response_format": "mp3",
                       "instructions": "Warm, friendly home assistant with an Indian accent."

@@ -2,13 +2,13 @@
   "id": "/app/",
   "name": "Harikson",
   "short_name": "Harikson",
-  "description": "Set up and control your Harikson robot: alarms, messages, calls, family.",
+  "description": "Set up and control your Harikson robot: talk, alarms, goals, messages, calls and family.",
   "start_url": "/app/",
   "scope": "/app/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#15142b",
-  "theme_color": "#050814",
+  "background_color": "#5a2fc2",
+  "theme_color": "#5a2fc2",
   "icons": [
     { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
     { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }

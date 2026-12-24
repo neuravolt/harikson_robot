@@ -39,6 +39,8 @@ esp32s3.menu.PartitionScheme.esp_sr_16.upload.maximum_size=6291456
 | RGB ring, 8 x WS2812B (board V1.7) | GPIO 2 |
 | ESP32 board's own RGB LED, if any (same colours) | GPIO 48 |
 
+Firmware 0.7.0: the name given in the app is saved and the robot restarts once (when idle) to learn it. "Harikson" always works too. **Compiled, not yet tried on a real robot.**
+
 Firmware 0.6.0: RGB light, colours in `hardware/README.md`. If the onboard LED stays dark, your board may have it on GPIO 38: change `LIGHT_ONBOARD`.
 
 Firmware 0.5.0: volume + / - change 10% a press (hold to repeat), also offline; the robot tells the server, so the app follows.

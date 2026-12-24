@@ -162,7 +162,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // apna token milta hai aur NVS mein save hota hai. Factory secret nahi hai to
 // dev robot ki tarah "test-token" use hota hai (server ELEVEN_ALLOW_TEST_TOKEN=1).
 #define DEVICE_TOKEN "test-token"
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
 #define DEVICE_LANG "hi"
 
 // ===================== Pins =====================
@@ -544,6 +544,9 @@ bool g_srReady = false;
 volatile bool g_srActive = false;
 volatile bool g_srCleanReq = false;
 volatile bool g_wakeReq = false;
+int g_nameCmd = 99;              // is id se aage = robot ka apna naam
+volatile bool g_ownName = false; // abhi apne naam se jaaga
+bool g_nameRestart = false;      // naya naam aaya: khali hone par restart
 uint32_t g_srRearmAt = 0;
 bool g_followUpPending = false;
 uint32_t g_followupAt = 0;
@@ -1073,7 +1076,16 @@ bool initSr() {
   addWakePhrase(3, "harry kson");
   addWakePhrase(4, "hurry kson");
   addWakePhrase(5, "eleven"); // purana shabd, jab tak Harikson robot pe test na ho
-  addWakePhrase(6, prefs.getString("wakeword", "").c_str());
+  int id = 6; // ids ke beech khali jagah nahi chalti
+  String extra = prefs.getString("wakeword", ""); // Serial "W" wala
+  if (extra.length())
+    addWakePhrase(id++, extra.c_str());
+  String own = prefs.getString("wakename", ""); // app mein rakha naam
+  g_nameCmd = id;
+  if (own.length()) {
+    addWakePhrase(id++, own.c_str());
+    addWakePhrase(id++, ("hello " + own).c_str());
+  }
   esp_mn_error_t *err = esp_mn_commands_update();
   if (err) {
     Serial.printf("[ERR] MN command update err=%d\n", err->num);
@@ -1117,6 +1129,7 @@ void srDetectTask(void *) {
         Serial.printf("[SR] Match cmd=%d prob=%.2f (%s)\n", r->command_id[0],
                       r->prob[0], r->string);
         g_srActive = false;
+        g_ownName = r->command_id[0] >= g_nameCmd;
         g_wakeReq = true;
       }
       g_mn->clean(g_mnData);
@@ -1584,6 +1597,9 @@ void startTurn(bool isFollowup = false) {
   d["type"] = "wake";
   d["turn"] = g_turn;
   d["mode"] = isFollowup ? "follow_up" : "wake_word";
+  if (!isFollowup && g_ownName)
+    d["own_name"] = true;
+  g_ownName = false;
   sendJson(d);
 
   heardSpeech = false;
@@ -1655,6 +1671,21 @@ void processMic() {
 }
 
 // ===================== Server messages =====================
+// App mein rakha naam ("kira"; "" = sirf Harikson). Naya shabd sirf restart par judta hai.
+void setOwnName(JsonVariantConst v) {
+  if (!v.is<const char *>())
+    return;
+  String w = v.as<const char *>();
+  if (w.length() > 20 || w == prefs.getString("wakename", ""))
+    return;
+  for (char c : w)
+    if (c != ' ' && !isalpha((unsigned char)c))
+      return;
+  prefs.putString("wakename", w);
+  g_nameRestart = true;
+  Serial.printf("[SR] Naya naam: \"%s\" - khali hone par restart\n", w.c_str());
+}
+
 void handleText(uint8_t *payload, size_t len) {
   JsonDocument doc;
   if (deserializeJson(doc, payload, len)) {
@@ -1712,6 +1743,7 @@ void handleText(uint8_t *payload, size_t len) {
       g_volume = constrain((int)(doc["volume"] | g_volume), 0, 100);
     if (!doc["muted"].isNull() && (bool)doc["muted"] != g_micMuted)
       setMicMuted((bool)doc["muted"], false); // app wala haal maano
+    setOwnName(doc["wake"]);
     Serial.printf("[LOGIN] OK. Owner=%s volume=%d%%\n", g_owner.c_str(),
                   g_volume);
 
@@ -1781,6 +1813,7 @@ void handleText(uint8_t *payload, size_t len) {
     }
     if (!doc["muted"].isNull())
       setMicMuted((bool)doc["muted"], false);
+    setOwnName(doc["wake"]);
     Serial.printf("[CONFIG] volume=%d%%\n", g_volume);
   }
   // Baaki unknown type: chup-chaap ignore (document ka rule)
@@ -1905,6 +1938,7 @@ void factoryReset() {
   g_alarmCount = 0; // naye owner ke liye saaf
   g_ringUntil = 0;
   prefs.remove("alarms");
+  prefs.remove("wakename");
   g_micMuted = digitalRead(MIC_SW) == LOW;
   prefs.remove("micmute");
   if (!g_factorySecret.length()) {
@@ -2032,6 +2066,10 @@ bool doOta() {
 
 void otaLoop() {
   otaWatchdog();
+  if (g_nameRestart && g_state == ST_IDLE && !g_callLive && !g_otaPending) {
+    delay(200);
+    ESP.restart();
+  }
   if (!g_otaPending || g_state != ST_IDLE || g_callLive || !g_token.length())
     return;
   g_otaPending = false;
@@ -2205,6 +2243,7 @@ void sendHello() {
   d["device_id"] = deviceId;
   d["token"] = g_token;
   d["fw"] = FW_VERSION;
+  d["wake"] = prefs.getString("wakename", "");
   d["lang"] = DEVICE_LANG;
   d["audio"] = USE_OPUS && opusStart() ? "opus" : "pcm16"; // faisla server ke "welcome" mein
   d["duplex"] = g_dxOk; // call mein dono saath bol sakte hain

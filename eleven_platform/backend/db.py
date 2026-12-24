@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -64,6 +65,15 @@ def init_db() -> None:
                 FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_memories_tenant ON memories(tenant_id);
+
+            -- What it noticed by itself and the person did not want: only a fingerprint, so it is not noticed again
+            CREATE TABLE IF NOT EXISTS memory_no (
+                tenant_id TEXT NOT NULL,
+                profile_id INTEGER NOT NULL,
+                hash TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, profile_id, hash),
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
 
             -- Circles: named groups of accounts (friends, family, a graduation batch)
             CREATE TABLE IF NOT EXISTS circles (
@@ -451,6 +461,139 @@ def init_db() -> None:
                 FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
             );
 
+            -- What we sell. The app shows only the buttons a model can do (caps)
+            CREATE TABLE IF NOT EXISTS products (
+                model TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'robot',     -- robot | plug | pump | light | gate
+                caps_json TEXT NOT NULL DEFAULT '[]',
+                default_name TEXT NOT NULL DEFAULT '',
+                blocked_json TEXT NOT NULL DEFAULT '[]', -- names customers may not give it
+                photo TEXT NOT NULL DEFAULT '',          -- small data: image
+                created_at INTEGER NOT NULL
+            );
+
+            -- One robot, several phones: an invite makes a profile linked to the other person's own account
+            CREATE TABLE IF NOT EXISTS home_invites (
+                code TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,                      -- adult | minor
+                expires INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                url TEXT NOT NULL,
+                urgent INTEGER NOT NULL DEFAULT 0,
+                seen INTEGER NOT NULL DEFAULT 0,
+                at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_notifications ON notifications(tenant_id, id);
+
+            -- Personal goals of one account (not of the home)
+            CREATE TABLE IF NOT EXISTS goals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                day TEXT NOT NULL,                       -- YYYY-MM-DD, India time
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT '',         -- '' | yes | partly | no
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_goals ON goals(tenant_id, day);
+
+            -- Whom Emergency help alerts, in order. account_id: gets the alert; phone: a number to tap and call
+            CREATE TABLE IF NOT EXISTS contact_names (  -- what one account calls another; only they see it
+                tenant_id TEXT NOT NULL,
+                other_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, other_id),
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                FOREIGN KEY (other_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS people_links (  -- two accounts that may call and write to each other, once accepted
+                tenant_id TEXT NOT NULL,                -- who asked
+                other_id TEXT NOT NULL,
+                accepted INTEGER NOT NULL DEFAULT 0,
+                at INTEGER NOT NULL,
+                PRIMARY KEY (tenant_id, other_id),
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+                FOREIGN KEY (other_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_links_other ON people_links(other_id);
+            CREATE TABLE IF NOT EXISTS emergency_contacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS sos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,                 -- the home
+                by_name TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active',    -- active | answered | cancelled | unanswered
+                step INTEGER NOT NULL DEFAULT 0,         -- alerts sent so far
+                next_at INTEGER NOT NULL,
+                answered_by TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS events (          -- Harikson Calendar, see events.py
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,                 -- the person's own account
+                title TEXT NOT NULL,
+                place TEXT NOT NULL DEFAULT '',
+                "at" INTEGER NOT NULL,
+                "end" INTEGER NOT NULL,
+                all_day INTEGER NOT NULL DEFAULT 0,
+                "repeat" TEXT NOT NULL DEFAULT '',       -- '' | week | month | year
+                remind INTEGER,                          -- minutes before, NULL = no reminder
+                shared INTEGER NOT NULL DEFAULT 0,       -- everyone in the home sees it
+                device_id TEXT NOT NULL DEFAULT '',      -- the robot that says it, '' = phone only
+                next_ring INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_tenant ON events(tenant_id);
+            CREATE INDEX IF NOT EXISTS idx_events_ring ON events(next_ring);
+            CREATE TABLE IF NOT EXISTS swiggy_links (
+                tenant_id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,                     -- encrypted, see swiggy.py
+                address_id TEXT NOT NULL DEFAULT '',     -- Swiggy's id; the address itself is not kept
+                address TEXT NOT NULL DEFAULT '',        -- its short name, e.g. Home
+                day_limit INTEGER NOT NULL DEFAULT 1000, -- rupees
+                spent_on TEXT NOT NULL DEFAULT '',
+                spent REAL NOT NULL DEFAULT 0,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS google_links (
+                tenant_id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,                     -- encrypted with the server's secret (gcal.py)
+                speak INTEGER NOT NULL DEFAULT 0,        -- the robot may read it to whoever asks
+                at INTEGER NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS phones (          -- a person's own number, proven with an SMS code
+                phone TEXT PRIMARY KEY,                  -- 919876543210
+                tenant_id TEXT NOT NULL UNIQUE,
+                findable INTEGER NOT NULL DEFAULT 1,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS signup_codes (
+                email TEXT PRIMARY KEY,
+                code_hash TEXT NOT NULL,
+                fails INTEGER NOT NULL DEFAULT 0,
+                expires INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
             -- Every portal query filters by account; the scheduler scans due alarms
             CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
             CREATE INDEX IF NOT EXISTS idx_conv_tenant ON conversations(tenant_id, id);
@@ -465,30 +608,60 @@ def init_db() -> None:
         # Columns added after a database was first created
         added = {
             "device_inventory": [("lost", "INTEGER NOT NULL DEFAULT 0"), ("activated_at", "INTEGER NOT NULL DEFAULT 0"),
-                                 ("warranty_until", "INTEGER NOT NULL DEFAULT 0")],
-            "devices": [("diag_until", "INTEGER NOT NULL DEFAULT 0")],
+                                 ("warranty_until", "INTEGER NOT NULL DEFAULT 0"), ("model", "TEXT NOT NULL DEFAULT 'harikson'")],
+            "devices": [("diag_until", "INTEGER NOT NULL DEFAULT 0"), ("room", "TEXT NOT NULL DEFAULT ''"),
+                        ("shared", "INTEGER NOT NULL DEFAULT 1"),  # people outside the home may see and call it
+                        ("wake", "TEXT NOT NULL DEFAULT ''")],  # its own wake name, once one passed the name check
+            "smart_devices": [("off_at", "INTEGER NOT NULL DEFAULT 0"),  # when its timer switches it off
+                              ("daily_at", "TEXT NOT NULL DEFAULT ''"), ("daily_min", "INTEGER NOT NULL DEFAULT 0"),  # on every day at, for minutes
+                              ("daily_done", "TEXT NOT NULL DEFAULT ''")],
+            "profiles": [("account_id", "TEXT NOT NULL DEFAULT ''"), ("can_settings", "INTEGER NOT NULL DEFAULT 0")],
+            "alarms": [("days", "TEXT NOT NULL DEFAULT ''"),        # '135' = Mon, Wed, Fri
+                       ("for_account", "TEXT NOT NULL DEFAULT ''"),  # rings on this person's phone too
+                       ("due_at", "INTEGER NOT NULL DEFAULT 0"), ("asks", "INTEGER NOT NULL DEFAULT 0"),  # medicine not taken yet
+                       ("taken_at", "INTEGER NOT NULL DEFAULT 0"), ("tell", "INTEGER NOT NULL DEFAULT 1")],
             "firmware_releases": [("rollout", "INTEGER NOT NULL DEFAULT 100"), ("paused", "INTEGER NOT NULL DEFAULT 0")],
             "vault_items": [("removed", "INTEGER NOT NULL DEFAULT 0")],  # by support: members cannot restore it
+            "calls": [("peer_id", "TEXT NOT NULL DEFAULT ''")],  # so "call back" reaches the same person
             "circles": [("suspended", "INTEGER NOT NULL DEFAULT 0")],
             "polls": [("reunion_json", "TEXT NOT NULL DEFAULT ''")],  # {place, dates, fixed, time} when it plans a reunion
-            "memories": [("approved", "INTEGER NOT NULL DEFAULT 1"), ("profile_id", "INTEGER NOT NULL DEFAULT 0")],
+            "memories": [("approved", "INTEGER NOT NULL DEFAULT 1"), ("profile_id", "INTEGER NOT NULL DEFAULT 0"),
+                         ("kind", "TEXT NOT NULL DEFAULT ''"), ("learned", "INTEGER NOT NULL DEFAULT 0")],  # learned: noticed by itself
             "conversations": [("profile_id", "INTEGER NOT NULL DEFAULT 0")],
             "messages": [("deliver_at", "INTEGER NOT NULL DEFAULT 0"), ("audio", "TEXT NOT NULL DEFAULT ''"),
                          ("summary", "TEXT NOT NULL DEFAULT ''"), ("urgent", "INTEGER NOT NULL DEFAULT 0"),
                          ("pushed", "INTEGER NOT NULL DEFAULT 1")],  # old messages never buzz; add_message writes 0
-            "tenants": [("quiet_start", "TEXT NOT NULL DEFAULT ''"), ("quiet_end", "TEXT NOT NULL DEFAULT ''"),
+            "contact_names": [("phone", "TEXT NOT NULL DEFAULT ''")],
+            "tenants": [("people_code", "TEXT NOT NULL DEFAULT ''"),  # what others scan or type to ask to connect
+                        ("quiet_start", "TEXT NOT NULL DEFAULT ''"), ("quiet_end", "TEXT NOT NULL DEFAULT ''"),
                         ("facts_scanned_at", "INTEGER NOT NULL DEFAULT 0"),
+                        ("learn", "TEXT NOT NULL DEFAULT 'ask'"),  # ask | auto | off: noticing things about this person
                         ("plan", "TEXT NOT NULL DEFAULT 'free'"), ("plan_until", "INTEGER NOT NULL DEFAULT 0"),
                         ("phone", "TEXT NOT NULL DEFAULT ''"), ("billing_state", "TEXT NOT NULL DEFAULT ''"),
                         ("away", "INTEGER NOT NULL DEFAULT 0"), ("away_note", "TEXT NOT NULL DEFAULT ''"),
                         ("call_mode", "TEXT NOT NULL DEFAULT 'receptionist'"),
-                        ("suspended", "INTEGER NOT NULL DEFAULT 0")],  # from circles and messages, not from their own robot
+                        ("suspended", "INTEGER NOT NULL DEFAULT 0"),  # from circles and messages, not from their own robot
+                        ("goals_private", "INTEGER NOT NULL DEFAULT 1")],
         }
         for table, columns in added.items():
             have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             for col, decl in columns:
                 if col not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_account ON profiles(account_id) WHERE account_id != ''")
+        # Two products may both have a 1.0.0: releases are per model
+        if "model" not in {r["name"] for r in conn.execute("PRAGMA table_info(firmware_releases)")}:
+            conn.execute("CREATE TABLE firmware_new (model TEXT NOT NULL DEFAULT 'harikson', version TEXT NOT NULL, sha256 TEXT NOT NULL, "
+                         "size INTEGER NOT NULL, created_at INTEGER NOT NULL, rollout INTEGER NOT NULL DEFAULT 100, "
+                         "paused INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (model, version))")
+            conn.execute("INSERT INTO firmware_new (version, sha256, size, created_at, rollout, paused) "
+                         "SELECT version, sha256, size, created_at, rollout, paused FROM firmware_releases")
+            conn.execute("DROP TABLE firmware_releases")
+            conn.execute("ALTER TABLE firmware_new RENAME TO firmware_releases")
+        conn.execute("INSERT OR IGNORE INTO products (model, name, kind, caps_json, default_name, created_at) VALUES (?, ?, 'robot', ?, 'Harikson', ?)",
+                     ("harikson", "Harikson robot", json.dumps(["talk", "alarms", "calls", "wave", "volume", "mic", "wake_name"]), int(time.time())))
+        # Pretend devices that every new account used to get
+        conn.execute("DELETE FROM smart_devices WHERE (name = 'Bedroom Light' AND protocol = 'zigbee2mqtt') OR (name = 'Ceiling Fan' AND protocol = 'esp_now')")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_push ON messages(deliver_at) WHERE pushed = 0")
         # Robots paired before activation was recorded
         conn.execute("UPDATE device_inventory SET activated_at = COALESCE((SELECT MIN(at) FROM device_events e WHERE e.device_id = "
@@ -507,15 +680,6 @@ def create_tenant(email: str, password: str, owner_name: str = "Ajay", home_city
         conn.execute(
             "INSERT INTO tenants (tenant_id, email, password_hash, owner_name, home_city, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (tenant_id, email.lower().strip(), _hash_password(password), owner_name.strip() or "Ajay", home_city.strip() or "Delhi", now),
-        )
-        # Seed default smart home devices & routine for immediate demo/testing
-        conn.execute(
-            "INSERT INTO smart_devices (id, tenant_id, name, room, kind, protocol, state_on) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("dev_" + secrets.token_hex(4), tenant_id, "Bedroom Light", "Bedroom", "light", "zigbee2mqtt", 0),
-        )
-        conn.execute(
-            "INSERT INTO smart_devices (id, tenant_id, name, room, kind, protocol, state_on) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("dev_" + secrets.token_hex(4), tenant_id, "Ceiling Fan", "Living Room", "fan", "esp_now", 0),
         )
     return get_tenant_by_id(tenant_id)
 
@@ -564,13 +728,13 @@ def _sha(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
 
-def add_inventory(device_id: str) -> str:
+def add_inventory(device_id: str, model: str = "harikson") -> str:
     """Factory step: record a robot and return its factory secret (shown once)."""
     secret = secrets.token_urlsafe(32)
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO device_inventory (device_id, factory_secret_hash, created_at) VALUES (?, ?, ?)",
-            (device_id, _sha(secret), int(time.time())),
+            "INSERT INTO device_inventory (device_id, factory_secret_hash, created_at, model) VALUES (?, ?, ?, ?)",
+            (device_id, _sha(secret), int(time.time()), model),
         )
         log_event(conn, device_id, "made")
     return secret
@@ -591,6 +755,7 @@ def register_device(device_id: str, factory_secret: str, reset: bool = False) ->
         if reset:
             for table, col in (("alarms", "device_id"), ("routines", "device_id"), ("mesh_nodes", "gateway_device_id"), ("devices", "device_id")):
                 conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (device_id,))
+            conn.execute("DELETE FROM smart_devices WHERE id = ? AND protocol = 'wifi'", (device_id,))
     return token
 
 
@@ -623,7 +788,7 @@ def pair_device(tenant_id: str, device_id: str, name: str, pair_code: str) -> di
             if existing["tenant_id"] != tenant_id:
                 for table, col in (("alarms", "device_id"), ("routines", "device_id"), ("mesh_nodes", "gateway_device_id")):
                     conn.execute(f"DELETE FROM {table} WHERE {col} = ? AND tenant_id != ?", (device_id, tenant_id))
-            conn.execute("UPDATE devices SET tenant_id = ?, name = ?, diag_until = 0 WHERE device_id = ?", (tenant_id, name, device_id))
+            conn.execute("UPDATE devices SET tenant_id = ?, name = ?, diag_until = 0, room = '', wake = '' WHERE device_id = ?", (tenant_id, name, device_id))
         else:
             conn.execute(
                 "INSERT INTO devices (device_id, tenant_id, name, device_token) VALUES (?, ?, ?, '')",
@@ -646,17 +811,27 @@ def version_key(v: str) -> tuple:
         return ()
 
 
-def add_release(version: str, sha256: str, size: int) -> None:
+def add_release(version: str, sha256: str, size: int, model: str = "harikson") -> None:
     with get_conn() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO firmware_releases (version, sha256, size, created_at) VALUES (?, ?, ?, ?)",
-            (version, sha256, size, int(time.time())),
+            "INSERT OR REPLACE INTO firmware_releases (version, sha256, size, created_at, model) VALUES (?, ?, ?, ?, ?)",
+            (version, sha256, size, int(time.time()), model),
         )
 
 
-def latest_release() -> dict | None:
+def device_model(device_id: str) -> str:
     with get_conn() as conn:
-        rows = [dict(r) for r in conn.execute("SELECT * FROM firmware_releases")]
+        r = conn.execute("SELECT model FROM device_inventory WHERE device_id = ?", (device_id,)).fetchone()
+    return r["model"] if r else "harikson"
+
+
+def release_file(version: str, model: str = "harikson") -> str:
+    return os.path.join(RELEASES_DIR, f"{version}.bin" if model == "harikson" else f"{model}-{version}.bin")
+
+
+def latest_release(model: str = "harikson") -> dict | None:
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM firmware_releases WHERE model = ?", (model,))]
     rows = [r for r in rows if version_key(r["version"])]
     return max(rows, key=lambda r: version_key(r["version"]), default=None)
 
@@ -722,7 +897,8 @@ def ensure_dev_device(device_id: str, token: str) -> dict | None:
 def list_devices(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT d.*, COALESCE(i.lost, 0) AS lost, COALESCE(i.warranty_until, 0) AS warranty_until "
+            "SELECT d.*, COALESCE(i.lost, 0) AS lost, COALESCE(i.warranty_until, 0) AS warranty_until, "
+            "COALESCE(i.model, 'harikson') AS model "
             "FROM devices d LEFT JOIN device_inventory i USING (device_id) "
             "WHERE d.tenant_id = ? ORDER BY d.last_seen DESC",
             (tenant_id,),
@@ -786,19 +962,41 @@ def get_recent_conversations(tenant_id: str, limit: int = 10, profile_id: int | 
         return [dict(r) for r in reversed(rows)]
 
 
-def clear_conversations(tenant_id: str) -> None:
+def clear_conversations(tenant_id: str, profile_id: int | None = None) -> None:
+    """One person's chat, or (None) all that the owner may see."""
     with get_conn() as conn:
-        conn.execute("DELETE FROM conversations WHERE tenant_id = ?", (tenant_id,))
+        conn.execute("DELETE FROM conversations WHERE tenant_id = ?" + (NOT_PRIVATE if profile_id is None else " AND profile_id = ?"),
+                     (tenant_id,) if profile_id is None else (tenant_id, profile_id))
 
 
-def create_alarm(tenant_id: str, device_id: str, kind: str, label: str, trigger_at: int, repeat_daily: bool = False) -> dict:
+def create_alarm(tenant_id: str, device_id: str, kind: str, label: str, trigger_at: int, repeat_daily: bool = False,
+                 days: str = "", for_account: str = "", tell: bool = True) -> dict:
     aid = "alm_" + secrets.token_hex(5)
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO alarms (id, tenant_id, device_id, kind, label, trigger_at, repeat_daily) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (aid, tenant_id, device_id, kind, label, trigger_at, 1 if repeat_daily else 0),
+            "INSERT INTO alarms (id, tenant_id, device_id, kind, label, trigger_at, repeat_daily, days, for_account, tell) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (aid, tenant_id, device_id, kind, label, trigger_at, 1 if repeat_daily else 0, days, for_account, int(tell)),
         )
         return dict(conn.execute("SELECT * FROM alarms WHERE id = ?", (aid,)).fetchone())
+
+
+def next_ring(alarm: dict, now: int) -> int:
+    """When a repeating alarm rings next, or 0 when it was a single one. India has no clock change, so a day is 86400 s."""
+    if not alarm["repeat_daily"] and not alarm["days"]:
+        return 0
+    at = alarm["trigger_at"]
+    while at <= now or (alarm["days"] and str(time.gmtime(at + 19800).tm_wday + 1) not in alarm["days"]):
+        at += 86400
+    return at
+
+
+def medicine_taken(tenant_id: str, alarm_id: str = "") -> int:
+    """One medicine, or (by voice) every one that is being asked about now."""
+    with get_conn() as conn:
+        return conn.execute("UPDATE alarms SET due_at = 0, asks = 0, taken_at = ? WHERE tenant_id = ? AND kind = 'medicine' AND "
+                            + ("id = ?" if alarm_id else "due_at > 0"),
+                            (int(time.time()), tenant_id, *([alarm_id] if alarm_id else []))).rowcount
 
 
 def list_alarms(tenant_id: str) -> list[dict]:
@@ -814,16 +1012,27 @@ def delete_alarm(tenant_id: str, alarm_id: str) -> str | None:
         return row["device_id"] if row else None
 
 
-ROBOT_ALARM_MAX = 20  # what the robot keeps in NVS
+ROBOT_ALARM_MAX = 20  # what the robot keeps in NVS: always the next ones, sent again whenever something changes
+ALARMS_MAX = 200      # in one home
+EVENTS_MAX = 1000     # in one person's calendar
+
+
+def alarms_full(tenant_id: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) FROM alarms WHERE tenant_id = ? AND enabled = 1 AND fired = 0", (tenant_id,)).fetchone()[0] >= ALARMS_MAX
 
 
 def robot_alarms(device_id: str) -> list[dict]:
-    """Upcoming alarms the robot saves, so it can ring them without internet."""
+    """The next alarms and event reminders. The robot saves them, so it can ring them without internet.
+    Events only while the robot is still in the home of the person whose event it is."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, kind, label, trigger_at, repeat_daily FROM alarms "
-            "WHERE device_id = ? AND enabled = 1 AND fired = 0 ORDER BY trigger_at LIMIT ?",
-            (device_id, ROBOT_ALARM_MAX),
+            "SELECT id, kind, label, trigger_at, repeat_daily FROM alarms WHERE device_id = ? AND enabled = 1 AND fired = 0 "
+            "UNION ALL SELECT e.id, 'reminder', e.title, e.next_ring, 0 FROM events e JOIN devices d ON d.device_id = e.device_id "
+            "WHERE e.device_id = ? AND e.next_ring > 0 AND "
+            "d.tenant_id = COALESCE((SELECT p.tenant_id FROM profiles p WHERE p.account_id = e.tenant_id), e.tenant_id) "
+            "ORDER BY 4 LIMIT ?",
+            (device_id, device_id, ROBOT_ALARM_MAX),
         ).fetchall()
     return [{"id": r["id"], "at": r["trigger_at"], "label": r["label"][:40], "kind": r["kind"], "daily": bool(r["repeat_daily"])} for r in rows]
 
@@ -913,11 +1122,126 @@ def list_smart_devices(tenant_id: str) -> list[dict]:
         return [dict(r) for r in conn.execute("SELECT * FROM smart_devices WHERE tenant_id = ?", (tenant_id,)).fetchall()]
 
 
-def toggle_smart_device(tenant_id: str, smart_id: str, state_on: bool) -> dict | None:
+def smart_device(tenant_id: str, smart_id: str) -> dict | None:
+    return next((s for s in list_smart_devices(tenant_id) if s["id"] == smart_id), None)
+
+
+def set_smart(smart_id: str, **fields) -> None:
+    f = {k: v for k, v in fields.items() if k in ("name", "room", "state_on", "off_at", "daily_at", "daily_min", "daily_done") and v is not None}
+    if f:
+        with get_conn() as conn:
+            conn.execute(f"UPDATE smart_devices SET {', '.join(k + ' = ?' for k in f)} WHERE id = ?", (*f.values(), smart_id))
+
+
+def pair_smart(tenant_id: str, device_id: str, name: str, kind: str) -> dict | None:
+    """A plug, light or pump whose button was just held. None = lost, or it still belongs to another home."""
+    now = int(time.time())
     with get_conn() as conn:
-        conn.execute("UPDATE smart_devices SET state_on = ? WHERE id = ? AND tenant_id = ?", (1 if state_on else 0, smart_id, tenant_id))
-        row = conn.execute("SELECT * FROM smart_devices WHERE id = ? AND tenant_id = ?", (smart_id, tenant_id)).fetchone()
-        return dict(row) if row else None
+        inv = conn.execute("SELECT lost FROM device_inventory WHERE device_id = ?", (device_id,)).fetchone()
+        old = conn.execute("SELECT tenant_id FROM smart_devices WHERE id = ?", (device_id,)).fetchone()
+        if not inv or inv["lost"] or (old and old["tenant_id"] != tenant_id):
+            return None
+        conn.execute("INSERT OR IGNORE INTO smart_devices (id, tenant_id, name, room, kind, protocol) VALUES (?, ?, ?, '', ?, 'wifi')",
+                     (device_id, tenant_id, name, kind))
+        conn.execute("UPDATE device_inventory SET activated_at = ?, warranty_until = ? WHERE device_id = ? AND activated_at = 0",
+                     (now, now + WARRANTY, device_id))
+        log_event(conn, device_id, "paired")
+    return smart_device(tenant_id, device_id)
+
+
+def smart_owner(device_id: str) -> str:
+    with get_conn() as conn:
+        r = conn.execute("SELECT tenant_id FROM smart_devices WHERE id = ?", (device_id,)).fetchone()
+    return r["tenant_id"] if r else ""
+
+
+def delete_smart(tenant_id: str, smart_id: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM smart_devices WHERE id = ? AND tenant_id = ?", (smart_id, tenant_id)).rowcount == 1
+
+
+def smart_due(hhmm: str, today: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM smart_devices WHERE daily_at = ? AND daily_done != ?", (hhmm, today))]
+
+
+# ---------- Google Calendar, mobile number ----------
+def google_link(tenant_id: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM google_links WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def save_google(tenant_id: str, token: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO google_links (tenant_id, token, at) VALUES (?, ?, ?) ON CONFLICT(tenant_id) DO UPDATE SET token = excluded.token, at = excluded.at",
+                     (tenant_id, token, int(time.time())))
+
+
+def google_speak(tenant_id: str, on: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE google_links SET speak = ? WHERE tenant_id = ?", (int(on), tenant_id))
+
+
+def delete_google(tenant_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM google_links WHERE tenant_id = ?", (tenant_id,))
+
+
+def swiggy_link(tenant_id: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM swiggy_links WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def save_swiggy(tenant_id: str, token: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO swiggy_links (tenant_id, token) VALUES (?, ?) ON CONFLICT(tenant_id) DO UPDATE SET token = excluded.token", (tenant_id, token))
+
+
+def set_swiggy(tenant_id: str, **new) -> None:
+    assert set(new) <= {"address_id", "address", "day_limit"}
+    with get_conn() as conn:
+        conn.execute(f"UPDATE swiggy_links SET {', '.join(k + ' = ?' for k in new)} WHERE tenant_id = ?", (*new.values(), tenant_id))
+
+
+def add_swiggy_spent(tenant_id: str, day: str, amount: float) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE swiggy_links SET spent = CASE WHEN spent_on = ? THEN spent ELSE 0 END + ?, spent_on = ? WHERE tenant_id = ?", (day, amount, day, tenant_id))
+
+
+def delete_swiggy(tenant_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM swiggy_links WHERE tenant_id = ?", (tenant_id,))
+
+
+def my_phone(tenant_id: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT phone, findable FROM phones WHERE tenant_id = ?", (tenant_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def save_phone(tenant_id: str, phone: str) -> None:
+    """Whoever proves the number last has it: numbers get new owners."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM phones WHERE phone = ? OR tenant_id = ?", (phone, tenant_id))
+        conn.execute("INSERT INTO phones (phone, tenant_id) VALUES (?, ?)", (phone, tenant_id))
+
+
+def phone_findable(tenant_id: str, on: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE phones SET findable = ? WHERE tenant_id = ?", (int(on), tenant_id))
+
+
+def delete_phone(tenant_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM phones WHERE tenant_id = ?", (tenant_id,))
+
+
+def tenant_by_phone(phone: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT tenant_id FROM phones WHERE phone = ? AND findable = 1", (phone,)).fetchone()
+    return get_tenant_by_id(r["tenant_id"]) if r else None
 
 
 def get_setting(key: str, default=None):
@@ -975,12 +1299,12 @@ def admin_robots(limit: int = 1000) -> list[dict]:
     """Every robot: factory-made ones (inventory) and dev robots that only exist as paired devices."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT i.device_id, i.lost, i.created_at AS made_at, (i.token_hash != '') AS registered, i.activated_at, i.warranty_until, "
+            "SELECT i.device_id, i.model, i.lost, i.created_at AS made_at, (i.token_hash != '') AS registered, i.activated_at, i.warranty_until, "
             "d.name, d.fw_version, d.online, d.last_seen, d.diag_until, t.email AS owner "
             "FROM device_inventory i LEFT JOIN devices d ON d.device_id = i.device_id "
             "LEFT JOIN tenants t ON t.tenant_id = d.tenant_id "
             "UNION ALL "
-            "SELECT d.device_id, 0, NULL, 1, 0, 0, d.name, d.fw_version, d.online, d.last_seen, d.diag_until, t.email "
+            "SELECT d.device_id, 'harikson', 0, NULL, 1, 0, 0, d.name, d.fw_version, d.online, d.last_seen, d.diag_until, t.email "
             "FROM devices d LEFT JOIN tenants t ON t.tenant_id = d.tenant_id "
             "WHERE d.device_id NOT IN (SELECT device_id FROM device_inventory) "
             "ORDER BY device_id LIMIT ?", (limit,)
@@ -1000,9 +1324,11 @@ def admin_set_lost(device_id: str, lost: bool) -> bool:
 
 def list_releases() -> list[dict]:
     with get_conn() as conn:
-        rows = conn.execute("SELECT version, sha256, size, created_at, rollout, paused, "
-                            "(SELECT COUNT(*) FROM devices d WHERE d.fw_version = r.version) AS running, "
-                            + ", ".join(f"(SELECT COUNT(*) FROM ota_status o WHERE o.version = r.version AND state = '{s}') AS {s}"
+        rows = conn.execute("SELECT model, version, sha256, size, created_at, rollout, paused, "
+                            "(SELECT COUNT(*) FROM devices d WHERE d.fw_version = r.version AND "
+                            "COALESCE((SELECT model FROM device_inventory i WHERE i.device_id = d.device_id), 'harikson') = r.model) AS running, "
+                            + ", ".join(f"(SELECT COUNT(*) FROM ota_status o WHERE o.version = r.version AND state = '{s}' AND "
+                                        "COALESCE((SELECT model FROM device_inventory i WHERE i.device_id = o.device_id), 'harikson') = r.model) AS " + s
                                         for s in ("offered", "downloading", "updated", "failed"))
                             + " FROM firmware_releases r").fetchall()
     return sorted((dict(r) for r in rows), key=lambda r: version_key(r["version"]), reverse=True)
@@ -1011,7 +1337,7 @@ def list_releases() -> list[dict]:
 APP_SLOT_BYTES = 0x600000  # partitions.csv app0/app1
 
 
-def publish_release(data: bytes, version: str, rollout: int = 100) -> dict:
+def publish_release(data: bytes, version: str, rollout: int = 100, model: str = "harikson") -> dict:
     """Check and store an OTA build. Raises ValueError with the reason."""
     version = version.strip()
     if not version_key(version):
@@ -1020,18 +1346,18 @@ def publish_release(data: bytes, version: str, rollout: int = 100) -> dict:
         raise ValueError("not an ESP32 app image (first byte must be 0xE9): use the app .bin, not the merged one")
     if len(data) > APP_SLOT_BYTES:
         raise ValueError("image bigger than the 6 MB app slot")
-    latest = latest_release()
+    latest = latest_release(model)
     if latest and version_key(version) <= version_key(latest["version"]):
         raise ValueError(f"version must be higher than {latest['version']}")
     os.makedirs(RELEASES_DIR, exist_ok=True)
     tmp = os.path.join(RELEASES_DIR, f".{version}.bin.tmp")
     with open(tmp, "wb") as f:
         f.write(data)
-    os.replace(tmp, os.path.join(RELEASES_DIR, f"{version}.bin"))
+    os.replace(tmp, release_file(version, model))
     sha = hashlib.sha256(data).hexdigest()
-    add_release(version, sha, len(data))
-    set_release(version, rollout)
-    return {"version": version, "sha256": sha, "size": len(data)}
+    add_release(version, sha, len(data), model)
+    set_release(version, rollout, model=model)
+    return {"model": model, "version": version, "sha256": sha, "size": len(data)}
 
 
 # ---------- Personal memory (facts the owner asked the robot to remember) ----------
@@ -1042,36 +1368,56 @@ def list_memories(tenant_id: str, approved_only: bool = True, profile_id: int = 
     """What a speaker may use: household memories plus that profile's own."""
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT id, text, approved, created_at, profile_id FROM memories WHERE tenant_id = ? AND profile_id IN (0, ?) "
+            "SELECT id, text, approved, created_at, profile_id, kind, learned FROM memories WHERE tenant_id = ? AND profile_id IN (0, ?) "
             + ("AND approved = 1 " if approved_only else "") + "ORDER BY id", (tenant_id, profile_id))]
 
 
 def portal_memories(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT id, text, approved, created_at, profile_id FROM memories WHERE tenant_id = ?" + NOT_PRIVATE + " ORDER BY id", (tenant_id,))]
+            "SELECT id, text, approved, created_at, profile_id, kind, learned FROM memories WHERE tenant_id = ?" + NOT_PRIVATE + " ORDER BY id", (tenant_id,))]
 
 
-def add_memory(tenant_id: str, text: str, approved: bool = True, profile_id: int = 0) -> dict | None:
-    """None when full (suggestions count too) or already known. The limit is per person."""
+def _same(text: str) -> str:
+    """Two texts with the same fingerprint say the same. The hour of a habit does not count."""
+    return hashlib.sha256(text.split("\u201d around")[0].strip(" .").lower().encode()).hexdigest()
+
+
+def _not_again(conn, tenant_id: str, where: str, args: tuple) -> None:
+    """Remember that these noticed things were not wanted."""
+    for r in conn.execute("SELECT profile_id, text FROM memories WHERE tenant_id = ? AND learned = 1 AND " + where, (tenant_id, *args)).fetchall():
+        conn.execute("INSERT OR IGNORE INTO memory_no VALUES (?, ?, ?)", (tenant_id, r["profile_id"], _same(r["text"])))
+
+
+def add_memory(tenant_id: str, text: str, approved: bool = True, profile_id: int = 0, kind: str = "", learned: bool = False) -> dict | None:
+    """None when full (suggestions count too) or already known. The limit is per person.
+    learned: noticed by itself. Then also None if they did not want it before, or if it would leave little room for what they ask for."""
     with get_conn() as conn:
+        if learned:
+            have = [_same(r["text"]) for r in conn.execute("SELECT text FROM memories WHERE tenant_id = ? AND profile_id IN (0, ?)", (tenant_id, profile_id))]
+            if _same(text) in have or conn.execute("SELECT 1 FROM memory_no WHERE tenant_id = ? AND profile_id = ? AND hash = ?", (tenant_id, profile_id, _same(text))).fetchone() \
+                    or conn.execute("SELECT COUNT(*) FROM memories WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id)).fetchone()[0] >= MEMORY_MAX * 0.6:
+                return None
         if conn.execute("SELECT 1 FROM memories WHERE tenant_id = ? AND profile_id = ? AND lower(text) = lower(?)",
                         (tenant_id, profile_id, text)).fetchone():
             return None
         if conn.execute("SELECT COUNT(*) FROM memories WHERE tenant_id = ? AND profile_id = ?",
                         (tenant_id, profile_id)).fetchone()[0] >= MEMORY_MAX:
             return None
-        cur = conn.execute("INSERT INTO memories (tenant_id, text, approved, created_at, profile_id) VALUES (?, ?, ?, ?, ?)",
-                           (tenant_id, text, int(approved), int(time.time()), profile_id))
+        cur = conn.execute("INSERT INTO memories (tenant_id, text, approved, created_at, profile_id, kind, learned) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (tenant_id, text, int(approved), int(time.time()), profile_id, kind, int(learned)))
         return {"id": cur.lastrowid, "text": text, "approved": int(approved)}
 
 
-def update_memory(tenant_id: str, memory_id: int, text: str | None = None, approved: bool | None = None) -> bool:
-    """From the portal: never another adult's private memory."""
+def update_memory(tenant_id: str, memory_id: int, text: str | None = None, approved: bool | None = None,
+                  profile_id: int | None = None) -> bool:
+    """From the portal: never another adult's private memory. profile_id: only that member's own."""
     with get_conn() as conn:
-        if not conn.execute("SELECT 1 FROM memories WHERE id = ? AND tenant_id = ?" + NOT_PRIVATE, (memory_id, tenant_id)).fetchone():
+        if not conn.execute("SELECT 1 FROM memories WHERE id = ? AND tenant_id = ?" + (NOT_PRIVATE if profile_id is None else " AND profile_id = ?"),
+                            (memory_id, tenant_id) if profile_id is None else (memory_id, tenant_id, profile_id)).fetchone():
             return False
         if text is not None:
+            _not_again(conn, tenant_id, "id = ? AND text != ?", (memory_id, text))  # the old words were wrong
             conn.execute("UPDATE memories SET text = ? WHERE id = ?", (text, memory_id))
         if approved is not None:
             conn.execute("UPDATE memories SET approved = ? WHERE id = ?", (int(approved), memory_id))
@@ -1092,19 +1438,36 @@ def search_conversations(tenant_id: str, words: list[str], limit: int = 3, profi
 
 
 def tenants_to_scan(limit: int = 20) -> list[dict]:
-    """Accounts with conversations newer than their last fact scan."""
+    """Homes with conversations newer than their last fact scan, at most once a day each."""
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT t.tenant_id, t.owner_name, t.facts_scanned_at FROM tenants t WHERE EXISTS "
-            "(SELECT 1 FROM conversations c WHERE c.tenant_id = t.tenant_id AND c.profile_id = 0 AND c.created_at > t.facts_scanned_at) "
-            "LIMIT ?", (limit,))]
+            "(SELECT 1 FROM conversations c WHERE c.tenant_id = t.tenant_id AND c.created_at > t.facts_scanned_at) "
+            "AND t.facts_scanned_at < ? ORDER BY t.facts_scanned_at LIMIT ?", (int(time.time()) - 20 * 3600, limit))]
 
 
-def conversations_since(tenant_id: str, since: int, limit: int = 40) -> list[dict]:
+def set_learn(account_id: str, mode: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tenants SET learn = ? WHERE tenant_id = ?", (mode, account_id))
+
+
+def learners(tenant_id: str) -> list[dict]:
+    """Whose chats in this home may be learned from: the owner's (0 = said to the robot, -1 = in the app) and each adult's who has
+    the app, so that they can see it and say no. Never a child's."""
+    with get_conn() as conn:
+        me = conn.execute("SELECT learn FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        rows = conn.execute("SELECT p.id, p.role, p.account_id, t.learn FROM profiles p LEFT JOIN tenants t ON t.tenant_id = p.account_id WHERE p.tenant_id = ?", (tenant_id,)).fetchall()
+    if not me:
+        return []
+    own = [{"pid": pid, "account": tenant_id, "mode": me["learn"]} for pid in (0, -1, *(r["id"] for r in rows if r["role"] == "owner"))]
+    return [x for x in own + [{"pid": r["id"], "account": r["account_id"], "mode": r["learn"]} for r in rows if r["role"] == "adult" and r["account_id"] and r["learn"]] if x["mode"] != "off"]
+
+
+def conversations_since(tenant_id: str, since: int, limit: int = 80, profile_id: int = 0) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT user_text, reply_text, created_at FROM conversations WHERE tenant_id = ? AND created_at > ? "
-            "AND profile_id = 0 AND intent = 'chat' ORDER BY id DESC LIMIT ?", (tenant_id, since, limit))]
+            "AND profile_id = ? AND intent IN ('chat', 'app') ORDER BY id DESC LIMIT ?", (tenant_id, since, profile_id, limit))]
 
 
 def mark_facts_scanned(tenant_id: str, at: int) -> None:
@@ -1112,9 +1475,19 @@ def mark_facts_scanned(tenant_id: str, at: int) -> None:
         conn.execute("UPDATE tenants SET facts_scanned_at = ? WHERE tenant_id = ?", (at, tenant_id))
 
 
+def forget_learned(tenant_id: str, profile_ids: list[int]) -> int:
+    """Everything it noticed by itself about one person."""
+    where = f"profile_id IN ({', '.join('?' * len(profile_ids))})"
+    with get_conn() as conn:
+        _not_again(conn, tenant_id, where, tuple(profile_ids))
+        return conn.execute("DELETE FROM memories WHERE tenant_id = ? AND learned = 1 AND " + where, (tenant_id, *profile_ids)).rowcount
+
+
 def delete_memory(tenant_id: str, memory_id: int, profile_id: int | None = None, household: bool = True) -> bool:
     """By voice: the speaker's own (profile_id), and household ones if allowed; from the portal (None): not another adult's."""
     with get_conn() as conn:
+        _not_again(conn, tenant_id, "id = ?" + (NOT_PRIVATE if profile_id is None else " AND profile_id IN (?, ?)"),
+                   (memory_id,) if profile_id is None else (memory_id, profile_id, 0 if household else profile_id))
         if profile_id is None:
             return conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ?" + NOT_PRIVATE, (memory_id, tenant_id)).rowcount == 1
         return conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ? AND profile_id IN (?, ?)",
@@ -1176,7 +1549,11 @@ def delete_tenant(tenant_id: str) -> list[str]:
     Factory robots stay in the inventory, unpaired, so they can be paired again."""
     for c in my_circles(tenant_id):
         leave_circle(c["id"], tenant_id)  # hands ownership on, so no circle is left without an owner
+    home = membership(tenant_id)
+    if home:
+        delete_profile(home["tenant_id"], home["id"])
     with get_conn() as conn:
+        conn.execute("DELETE FROM emergency_contacts WHERE account_id = ?", (tenant_id,))
         dids = [r["device_id"] for r in conn.execute("SELECT device_id FROM devices WHERE tenant_id = ?", (tenant_id,))]
         for d in dids:
             log_event(conn, d, "unpaired", "account deleted")
@@ -1196,15 +1573,24 @@ def export_tenant(tenant_id: str) -> dict:
             "conversations": rows("SELECT device_id, user_text, reply_text, intent, created_at FROM conversations "
                                   "WHERE tenant_id = ?" + NOT_PRIVATE + " ORDER BY id", tenant_id),
             "alarms": rows("SELECT device_id, kind, label, trigger_at, repeat_daily, enabled, fired FROM alarms WHERE tenant_id = ?", tenant_id),
+            "calendar": rows('SELECT title, place, "at", "end", all_day, "repeat", remind, shared FROM events WHERE tenant_id = ?', tenant_id),
             "routines": rows("SELECT * FROM routines WHERE tenant_id = ?", tenant_id),
             "calls": rows("SELECT peer, direction, result, started_at, seconds FROM calls WHERE tenant_id = ? ORDER BY id", tenant_id),
             "lists": rows("SELECT list_name, text, created_at FROM list_items WHERE tenant_id = ?", tenant_id),
-            "memories": rows("SELECT text, approved, created_at FROM memories WHERE tenant_id = ?" + NOT_PRIVATE, tenant_id),
+            "memories": rows("SELECT text, kind, learned, approved, created_at FROM memories WHERE tenant_id = ?" + NOT_PRIVATE, tenant_id),
+            "goals": rows("SELECT day, text, status FROM goals WHERE tenant_id = ? ORDER BY id", tenant_id),
+            "emergency_contacts": rows("SELECT name, phone FROM emergency_contacts WHERE tenant_id = ?", tenant_id),
+            "notifications": rows("SELECT title, body, at FROM notifications WHERE tenant_id = ? ORDER BY id", tenant_id),
             "family": rows("SELECT name, role, created_at FROM profiles WHERE tenant_id = ?", tenant_id),
             "payments": rows("SELECT order_id, plan_name, amount, status, invoice_no, created_at, paid_at FROM payments "
                              "WHERE tenant_id = ?", tenant_id),
             "smart_devices": rows("SELECT * FROM smart_devices WHERE tenant_id = ?", tenant_id),
             "mesh_nodes": rows("SELECT * FROM mesh_nodes WHERE tenant_id = ?", tenant_id),
+            "saved_names": rows("SELECT name, phone FROM contact_names WHERE tenant_id = ?", tenant_id),
+            "mobile_number": rows("SELECT phone, findable FROM phones WHERE tenant_id = ?", tenant_id),
+            "swiggy": rows("SELECT address, day_limit, spent_on, spent FROM swiggy_links WHERE tenant_id = ?", tenant_id),  # never the key
+            "google_calendar": rows("SELECT speak, at FROM google_links WHERE tenant_id = ?", tenant_id),  # never the key
+            "people": [{"name": x["name"], "accepted": bool(x["accepted"])} for x in links(tenant_id)],
             "circles": rows("SELECT c.name, c.kind, m.role, m.joined_at FROM circle_members m JOIN circles c ON c.id = m.circle_id "
                             "WHERE m.tenant_id = ?", tenant_id),
             "support": rows("SELECT t.id, t.category, t.subject, t.status, m.from_support, m.text, m.at FROM tickets t "
@@ -1270,11 +1656,104 @@ def circle_detail(circle_id: str, viewer: str) -> dict | None:
         members = [dict(r) for r in conn.execute(
             "SELECT m.tenant_id, m.role, m.joined_at, t.owner_name AS name FROM circle_members m "
             "JOIN tenants t ON t.tenant_id = m.tenant_id WHERE m.circle_id = ? ORDER BY m.joined_at", (circle_id,))]
+    saved = saved_names(viewer)
+    for m in members:
+        m.update(real_name=m["name"], name=saved.get(m["tenant_id"], m["name"]))
     d = dict(c)
     if me["role"] == "member":
         d.pop("invite_code")  # only owner and admins share the invite
     d.update(my_role=me["role"], muted=bool(me["muted"]), device_id=me["device_id"], members=members)
     return d
+
+
+def saved_names(tenant_id: str) -> dict[str, str]:
+    """{account: the name this account saved for it}"""
+    with get_conn() as conn:
+        return {r["other_id"]: r["name"] for r in conn.execute("SELECT other_id, name FROM contact_names WHERE tenant_id = ? AND name != ''", (tenant_id,))}
+
+
+def save_name(tenant_id: str, other_id: str, name: str, phone: str | None = None) -> None:
+    """Empty name: back to their own. phone None: as it was. Messages and calls already in the lists follow."""
+    with get_conn() as conn:
+        conn.execute("INSERT INTO contact_names (tenant_id, other_id, name, phone) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, other_id) "
+                     "DO UPDATE SET name = excluded.name, phone = CASE WHEN ? THEN phone ELSE excluded.phone END",
+                     (tenant_id, other_id, name, phone or "", phone is None))
+        conn.execute("DELETE FROM contact_names WHERE tenant_id = ? AND name = '' AND phone = ''", (tenant_id,))
+        shown = name or conn.execute("SELECT owner_name FROM tenants WHERE tenant_id = ?", (other_id,)).fetchone()["owner_name"]
+        conn.execute("UPDATE messages SET from_name = ? WHERE to_tenant = ? AND from_tenant = ?", (shown, tenant_id, other_id))
+        conn.execute("UPDATE calls SET peer = ? WHERE tenant_id = ? AND peer_id = ?", (shown, tenant_id, other_id))
+
+
+def saved_phones(tenant_id: str) -> dict[str, str]:
+    with get_conn() as conn:
+        return {r["other_id"]: r["phone"] for r in conn.execute("SELECT other_id, phone FROM contact_names WHERE tenant_id = ?", (tenant_id,))}
+
+
+def person_code(tenant_id: str, new: bool = False) -> str:
+    """ASHA-T4W9. Only good for asking: the owner still has to accept."""
+    with get_conn() as conn:
+        t = conn.execute("SELECT people_code, owner_name FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        if t["people_code"] and not new:
+            return t["people_code"]
+        first = re.sub(r"[^A-Z]", "", t["owner_name"].split()[0].upper())[:8] if t["owner_name"].split() else ""
+        while True:
+            code = f"{first or 'HARI'}-{_invite_code()[:4]}"
+            if not conn.execute("SELECT 1 FROM tenants WHERE people_code = ?", (code,)).fetchone():
+                break
+        conn.execute("UPDATE tenants SET people_code = ? WHERE tenant_id = ?", (code, tenant_id))
+        return code
+
+
+def tenant_by_code(code: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT tenant_id FROM tenants WHERE people_code = ? AND people_code != ''", (code.strip().upper(),)).fetchone()
+    return get_tenant_by_id(r["tenant_id"]) if r else None
+
+
+def links(tenant_id: str) -> list[dict]:
+    """[{id, name, at, accepted, mine}]: people connected to this account, and requests both ways (mine = I asked)."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT t.tenant_id AS id, t.owner_name AS name, l.at, l.accepted, l.tenant_id = ? AS mine FROM people_links l "
+            "JOIN tenants t ON t.tenant_id = CASE WHEN l.tenant_id = ? THEN l.other_id ELSE l.tenant_id END "
+            "WHERE l.tenant_id = ? OR l.other_id = ? ORDER BY t.owner_name COLLATE NOCASE", (tenant_id,) * 4)]
+
+
+def linked(a: str, b: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("SELECT 1 FROM people_links WHERE accepted = 1 AND ((tenant_id = ? AND other_id = ?) OR (tenant_id = ? AND other_id = ?))",
+                            (a, b, b, a)).fetchone() is not None
+
+
+def ask_link(tenant_id: str, other_id: str) -> bool:
+    """Ask to connect. True if they are connected now, because the other one had asked already."""
+    if accept_link(tenant_id, other_id):
+        return True
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO people_links (tenant_id, other_id, at) VALUES (?, ?, ?)", (tenant_id, other_id, int(time.time())))
+    return False
+
+
+def accept_link(tenant_id: str, asked_by: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("UPDATE people_links SET accepted = 1 WHERE tenant_id = ? AND other_id = ?", (asked_by, tenant_id)).rowcount == 1
+
+
+def remove_link(a: str, b: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM people_links WHERE (tenant_id = ? AND other_id = ?) OR (tenant_id = ? AND other_id = ?)", (a, b, b, a))
+
+
+def outside_robots(tenant_id: str) -> list[dict]:
+    """The robots people outside may see. ref stands in for the ID on the sticker, which stays private."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT rowid AS ref, device_id, name, room FROM devices WHERE tenant_id = ? AND shared = 1 ORDER BY name",
+                                              (home_id(tenant_id),))]
+
+
+def share_device(device_id: str, on: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE devices SET shared = ? WHERE device_id = ?", (int(on), device_id))
 
 
 def my_circles(tenant_id: str) -> list[dict]:
@@ -1389,6 +1868,7 @@ MESSAGE_INBOX_MAX = 200
 
 def add_message(to_tenant: str, from_name: str, text: str, from_tenant: str | None = None,
                 circle_id: str | None = None, to_device: str | None = None, deliver_at: int = 0, audio: str = "") -> int:
+    from_name = saved_names(to_tenant).get(from_tenant, from_name)
     with get_conn() as conn:
         cur = conn.execute("INSERT INTO messages (to_tenant, to_device, from_tenant, from_name, circle_id, text, created_at, deliver_at, audio, pushed) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
@@ -1401,7 +1881,7 @@ def add_message(to_tenant: str, from_name: str, text: str, from_tenant: str | No
 def inbox(tenant_id: str, limit: int = 100) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT m.id, m.from_name, m.text, m.created_at, m.heard, m.circle_id, c.name AS circle_name, m.to_device, "
+            "SELECT m.id, m.from_name, m.from_tenant, m.text, m.created_at, m.heard, m.circle_id, c.name AS circle_name, m.to_device, "
             "m.audio != '' AS voice, m.summary, m.urgent, COALESCE(m.from_tenant, m.to_tenant) != m.to_tenant AS from_other "
             "FROM messages m LEFT JOIN circles c ON c.id = m.circle_id WHERE m.to_tenant = ? AND m.deliver_at <= ? "
             "ORDER BY m.id DESC LIMIT ?", (tenant_id, int(time.time()), limit))]
@@ -1598,7 +2078,7 @@ def vault_item(item_id: int) -> dict | None:
 
 def vault_list(circle_id: str, viewer: str, deleted: bool = False) -> list[dict]:
     """Timeline, newest first. A locked capsule shows only who, when it opens, and no content (except to its uploader)."""
-    now = int(time.time())
+    now, saved = int(time.time()), saved_names(viewer)
     with get_conn() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM vault_items WHERE circle_id = ? AND (deleted_at > 0) = ? ORDER BY taken_at DESC, id DESC",
@@ -1611,6 +2091,8 @@ def vault_list(circle_id: str, viewer: str, deleted: bool = False) -> list[dict]
                 "SELECT emoji, COUNT(*) AS n FROM vault_reactions WHERE item_id = ? GROUP BY emoji", (r["id"],))}
             mine = conn.execute("SELECT emoji FROM vault_reactions WHERE item_id = ? AND tenant_id = ?", (r["id"], viewer)).fetchone()
             r["my_reaction"] = mine["emoji"] if mine else ""
+            for x in (r, *r["comments"]):
+                x["by_name"] = saved.get(x["tenant_id"], x["by_name"])
             if r["locked"] and r["tenant_id"] != viewer:
                 r.update(caption="", comments=[], reactions={}, mime="", size=0)
     return rows
@@ -1811,28 +2293,29 @@ def set_call_mode(tenant_id: str, mode: str) -> None:
         conn.execute("UPDATE tenants SET call_mode = ? WHERE tenant_id = ?", (mode, tenant_id))
 
 
-def ring_devices(tenant_id: str, circle_id: str | None) -> list[str]:
-    """Robots of this account that a call from this circle may ring (same choice as for messages)."""
+def ring_devices(tenant_id: str, circle_id: str | None, outside: bool = True) -> list[str]:
+    """Robots of this account that a call from this circle may ring (same choice as for messages).
+    outside: the caller lives in another home, so not the robots that are hidden from people."""
     with get_conn() as conn:
         return [r[0] for r in conn.execute(
             "SELECT d.device_id FROM devices d LEFT JOIN circle_members cm ON cm.circle_id = ? AND cm.tenant_id = d.tenant_id "
-            "WHERE d.tenant_id = ? AND COALESCE(cm.muted, 0) = 0 AND (cm.device_id IS NULL OR cm.device_id = d.device_id)",
-            (circle_id, tenant_id))]
+            "WHERE d.tenant_id = ? AND COALESCE(cm.muted, 0) = 0 AND (cm.device_id IS NULL OR cm.device_id = d.device_id) AND (d.shared = 1 OR NOT ?)",
+            (circle_id, home_id(tenant_id), outside))]
 
 
-def add_call(tenant_id: str, peer: str, direction: str, result: str, started_at: int, seconds: int) -> None:
+def add_call(tenant_id: str, peer: str, direction: str, result: str, started_at: int, seconds: int, peer_id: str = "") -> None:
     with get_conn() as conn:
         if not conn.execute("SELECT 1 FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone():
             return  # account deleted during the call
-        conn.execute("INSERT INTO calls (tenant_id, peer, direction, result, started_at, seconds) VALUES (?,?,?,?,?,?)",
-                     (tenant_id, peer, direction, result, started_at, seconds))
+        conn.execute("INSERT INTO calls (tenant_id, peer, direction, result, started_at, seconds, peer_id) VALUES (?,?,?,?,?,?,?)",
+                     (tenant_id, peer, direction, result, started_at, seconds, peer_id))
         conn.execute("DELETE FROM calls WHERE tenant_id = ? AND id NOT IN (SELECT id FROM calls WHERE tenant_id = ? ORDER BY id DESC LIMIT 200)",
                      (tenant_id, tenant_id))
 
 
 def call_history(tenant_id: str, limit: int = 30) -> list[dict]:
     with get_conn() as conn:
-        return [dict(r) for r in conn.execute("SELECT id, peer, direction, result, started_at, seconds FROM calls WHERE tenant_id = ? "
+        return [dict(r) for r in conn.execute("SELECT id, peer, peer_id, direction, result, started_at, seconds FROM calls WHERE tenant_id = ? "
                                               "ORDER BY id DESC LIMIT ?", (tenant_id, limit))]
 
 
@@ -1843,7 +2326,7 @@ PROFILE_MAX = 10
 def profiles(tenant_id: str) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT id, name, role, can_message, quiet_start, quiet_end FROM profiles WHERE tenant_id = ? ORDER BY id", (tenant_id,))]
+            "SELECT id, name, role, can_message, can_settings, quiet_start, quiet_end, account_id FROM profiles WHERE tenant_id = ? ORDER BY id", (tenant_id,))]
 
 
 def add_profile(tenant_id: str, name: str, role: str, pin: str) -> tuple[int, str]:
@@ -1869,7 +2352,7 @@ def check_pin(tenant_id: str, profile_id: int, pin: str) -> bool:
 def update_profile(tenant_id: str, profile_id: int, **fields) -> None:
     if "pin" in fields:
         fields["pin_hash"] = _hash_password(fields.pop("pin"))
-    allowed = {k: v for k, v in fields.items() if k in ("pin_hash", "can_message", "quiet_start", "quiet_end")}
+    allowed = {k: v for k, v in fields.items() if k in ("pin_hash", "can_message", "can_settings", "quiet_start", "quiet_end")}
     if allowed:
         with get_conn() as conn:
             conn.execute(f"UPDATE profiles SET {', '.join(f'{k} = ?' for k in allowed)} WHERE id = ? AND tenant_id = ?",
@@ -1882,6 +2365,7 @@ def delete_profile(tenant_id: str, profile_id: int) -> bool:
         if not conn.execute("DELETE FROM profiles WHERE id = ? AND tenant_id = ?", (profile_id, tenant_id)).rowcount:
             return False
         conn.execute("DELETE FROM memories WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
+        conn.execute("DELETE FROM memory_no WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
         conn.execute("DELETE FROM conversations WHERE tenant_id = ? AND profile_id = ?", (tenant_id, profile_id))
         return True
 
@@ -1896,10 +2380,10 @@ def tenant_by_email(email: str) -> str:
     return r["tenant_id"] if r else ""
 
 
-def set_release(version: str, rollout: int | None = None, paused: bool | None = None) -> bool:
+def set_release(version: str, rollout: int | None = None, paused: bool | None = None, model: str = "harikson") -> bool:
     with get_conn() as conn:
-        return conn.execute("UPDATE firmware_releases SET rollout = COALESCE(?, rollout), paused = COALESCE(?, paused) WHERE version = ?",
-                            (rollout, None if paused is None else int(paused), version)).rowcount == 1
+        return conn.execute("UPDATE firmware_releases SET rollout = COALESCE(?, rollout), paused = COALESCE(?, paused) WHERE version = ? AND model = ?",
+                            (rollout, None if paused is None else int(paused), version, model)).rowcount == 1
 
 
 def release_for(fw: str, device_id: str = "") -> dict | None:
@@ -1907,7 +2391,7 @@ def release_for(fw: str, device_id: str = "") -> dict | None:
     with get_conn() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT r.*, COALESCE(o.fails, 0) AS fails FROM firmware_releases r LEFT JOIN ota_status o "
-            "ON o.version = r.version AND o.device_id = ? WHERE r.paused = 0", (device_id,))]
+            "ON o.version = r.version AND o.device_id = ? WHERE r.paused = 0 AND r.model = ?", (device_id, device_model(device_id)))]
     ok = [r for r in rows if version_key(r["version"]) and version_key(r["version"]) > version_key(fw) and r["fails"] < OTA_MAX_FAILS
           and int(hashlib.sha256(f"{device_id}/{r['version']}".encode()).hexdigest(), 16) % 100 < r["rollout"]]
     return max(ok, key=lambda r: version_key(r["version"]), default=None)
@@ -1921,7 +2405,7 @@ def ota_mark(device_id: str, version: str, state: str) -> None:
 
 def ota_seen(device_id: str, fw: str) -> str:
     """The robot came online running `fw`: did its update work? Returns a version that was just paused for failing, or ""."""
-    now, stop = int(time.time()), ""
+    now, stop, model = int(time.time()), "", device_model(device_id)
     with get_conn() as conn:
         conn.execute("UPDATE ota_status SET state = 'updated', at = ? WHERE device_id = ? AND version = ? AND state != 'updated'", (now, device_id, fw))
         for r in conn.execute("SELECT version FROM ota_status WHERE device_id = ? AND (state = 'downloading' OR state = 'updated' AND version != ?)",
@@ -1932,9 +2416,10 @@ def ota_seen(device_id: str, fw: str) -> str:
             # it fetched (or ran) the newer build and is back on the old one: rolled back, or the download broke
             conn.execute("UPDATE ota_status SET state = 'failed', fails = fails + 1, at = ? WHERE device_id = ? AND version = ?", (now, device_id, v))
             log_event(conn, device_id, "update failed", f"{v}, still on {fw}")
-            n = conn.execute("SELECT SUM(state = 'failed') AS bad, SUM(state = 'updated') AS good FROM ota_status WHERE version = ?", (v,)).fetchone()
+            n = conn.execute("SELECT SUM(state = 'failed') AS bad, SUM(state = 'updated') AS good FROM ota_status o WHERE version = ? "
+                             "AND COALESCE((SELECT model FROM device_inventory i WHERE i.device_id = o.device_id), 'harikson') = ?", (v, model)).fetchone()
             if n["bad"] >= 3 and n["bad"] * 3 >= n["good"] and conn.execute(
-                    "UPDATE firmware_releases SET paused = 1 WHERE version = ? AND paused = 0", (v,)).rowcount:
+                    "UPDATE firmware_releases SET paused = 1 WHERE version = ? AND model = ? AND paused = 0", (v, model)).rowcount:
                 stop = v
     return stop
 
@@ -2144,3 +2629,240 @@ def diagnostics(device_id: str) -> dict | None:
     with get_conn() as conn:
         r = conn.execute("SELECT diag_until, rssi, heap, uptime, fw_version, last_seen, online FROM devices WHERE device_id = ?", (device_id,)).fetchone()
     return dict(r) if r else None
+
+
+# ---------- Home members: several phones, one robot ----------
+def membership(account_id: str) -> dict | None:
+    """The home this account joined (its profile there), or None: it is its own home."""
+    with get_conn() as conn:
+        r = conn.execute("SELECT id, tenant_id, name, role, can_message, can_settings, quiet_start, quiet_end FROM profiles "
+                         "WHERE account_id = ?", (account_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def home_id(account_id: str) -> str:
+    m = membership(account_id)
+    return m["tenant_id"] if m else account_id
+
+
+def new_home_invite(tenant_id: str, name: str, role: str) -> str:
+    code = _invite_code()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM home_invites WHERE expires < ? OR (tenant_id = ? AND name = ?)", (int(time.time()), tenant_id, name))
+        conn.execute("INSERT INTO home_invites (code, tenant_id, name, role, expires) VALUES (?, ?, ?, ?, ?)",
+                     (code, tenant_id, name, role, int(time.time()) + 7 * 86400))
+    return code
+
+
+def home_invite(code: str) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT i.*, t.owner_name AS owner FROM home_invites i JOIN tenants t USING (tenant_id) WHERE code = ? AND expires > ?",
+                         (code.strip().upper(), int(time.time()))).fetchone()
+    return dict(r) if r else None
+
+
+def join_home(account_id: str, code: str) -> str:
+    """"" when joined, else the reason. The code works once.
+    ponytail: one home per account; add a home switch when people ask for two"""
+    inv = home_invite(code)
+    if not inv:
+        return "This invite is not valid any more. Ask for a new one."
+    if inv["tenant_id"] == account_id:
+        return "This is your own home."
+    if membership(account_id):
+        return "You are already in a home. Leave it first."
+    if list_devices(account_id):
+        return "You have a device of your own. Remove it first to join another home."
+    with get_conn() as conn:
+        if conn.execute("SELECT 1 FROM profiles WHERE account_id != '' AND tenant_id = ?", (account_id,)).fetchone():
+            return "Other people are in your own home. Remove them first."
+        if conn.execute("DELETE FROM home_invites WHERE code = ?", (inv["code"],)).rowcount != 1:
+            return "This invite is not valid any more. Ask for a new one."
+    pid, why = add_profile(inv["tenant_id"], inv["name"], inv["role"], secrets.token_hex(16))  # no spoken PIN until they set one
+    if not pid:
+        return why
+    with get_conn() as conn:
+        conn.execute("UPDATE profiles SET account_id = ? WHERE id = ?", (account_id, pid))
+    return ""
+
+
+# ---------- Products ----------
+CAPS = ("talk", "alarms", "calls", "wave", "volume", "mic", "wake_name", "power", "timer", "level", "open")
+
+
+def products() -> list[dict]:
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT p.*, (SELECT COUNT(*) FROM device_inventory i WHERE i.model = p.model) AS made "
+                                              "FROM products p ORDER BY created_at, model")]
+    for r in rows:
+        r["caps"], r["blocked"] = json.loads(r.pop("caps_json")), json.loads(r.pop("blocked_json"))
+    return rows
+
+
+def product(model: str) -> dict:
+    ps = {p["model"]: p for p in products()}
+    return ps.get(model) or ps["harikson"]
+
+
+def save_product(model: str, name: str, kind: str, caps: list[str], default_name: str, blocked: list[str], photo: str) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO products (model, name, kind, caps_json, default_name, blocked_json, photo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                     "ON CONFLICT(model) DO UPDATE SET name = excluded.name, kind = excluded.kind, caps_json = excluded.caps_json, "
+                     "default_name = excluded.default_name, blocked_json = excluded.blocked_json, photo = excluded.photo",
+                     (model, name, kind, json.dumps(caps), default_name, json.dumps(blocked), photo, int(time.time())))
+
+
+def delete_product(model: str) -> bool:
+    """Only one that was never made and has no firmware."""
+    with get_conn() as conn:
+        return model != "harikson" and conn.execute(
+            "DELETE FROM products WHERE model = ? AND NOT EXISTS (SELECT 1 FROM device_inventory WHERE model = ?) "
+            "AND NOT EXISTS (SELECT 1 FROM firmware_releases WHERE model = ?)", (model, model, model)).rowcount == 1
+
+
+def update_device(device_id: str, **fields) -> None:
+    allowed = {k: v for k, v in fields.items() if k in ("name", "room", "wake") and v is not None}
+    if allowed:
+        with get_conn() as conn:
+            conn.execute(f"UPDATE devices SET {', '.join(f'{k} = ?' for k in allowed)} WHERE device_id = ?", (*allowed.values(), device_id))
+
+
+# ---------- Notifications list in the app ----------
+def add_notification(tenant_id: str, title: str, body: str, url: str, urgent: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO notifications (tenant_id, title, body, url, urgent, at) SELECT ?, ?, ?, ?, ?, ? "
+                     "WHERE EXISTS (SELECT 1 FROM tenants WHERE tenant_id = ?)",
+                     (tenant_id, title[:80], body if len(body) <= 160 else body[:159].rsplit(" ", 1)[0] + "…", url, int(urgent), int(time.time()), tenant_id))
+        conn.execute("DELETE FROM notifications WHERE tenant_id = ? AND id NOT IN (SELECT id FROM notifications WHERE tenant_id = ? "
+                     "ORDER BY id DESC LIMIT 100)", (tenant_id, tenant_id))
+
+
+def notifications(tenant_id: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT id, title, body, url, urgent, seen, at FROM notifications WHERE tenant_id = ? ORDER BY id DESC", (tenant_id,))]
+
+
+def notifications_seen(tenant_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE notifications SET seen = 1 WHERE tenant_id = ?", (tenant_id,))
+
+
+# ---------- Goals ----------
+GOALS_MAX = 3  # a day
+
+
+def goals(account_id: str, since: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT id, day, text, status FROM goals WHERE tenant_id = ? AND day >= ? ORDER BY id", (account_id, since))]
+
+
+def add_goal(account_id: str, day: str, text: str) -> int:
+    """0 when the day is full or the goal is already there."""
+    with get_conn() as conn:
+        have = [r["text"].lower() for r in conn.execute("SELECT text FROM goals WHERE tenant_id = ? AND day = ?", (account_id, day))]
+        if len(have) >= GOALS_MAX or text.lower() in have:
+            return 0
+        return conn.execute("INSERT INTO goals (tenant_id, day, text) VALUES (?, ?, ?)", (account_id, day, text)).lastrowid
+
+
+def update_goal(account_id: str, goal_id: int, text: str | None = None, status: str | None = None) -> bool:
+    with get_conn() as conn:
+        return conn.execute("UPDATE goals SET text = COALESCE(?, text), status = COALESCE(?, status) WHERE id = ? AND tenant_id = ?",
+                            (text, status, goal_id, account_id)).rowcount == 1
+
+
+def delete_goal(account_id: str, goal_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM goals WHERE id = ? AND tenant_id = ?", (goal_id, account_id)).rowcount == 1
+
+
+def set_goals_private(account_id: str, on: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tenants SET goals_private = ? WHERE tenant_id = ?", (int(on), account_id))
+
+
+def goal_people(today: str, week_ago: str) -> list[dict]:
+    """People who used goals in the last week: how many today, and how many are still open."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT t.*, SUM(g.day = ?) AS today, SUM(g.day = ? AND g.status = '') AS open, COUNT(*) AS week, SUM(g.status = 'yes') AS week_done "
+            "FROM goals g JOIN tenants t USING (tenant_id) WHERE g.day >= ? GROUP BY t.tenant_id", (today, today, week_ago))]
+
+
+# ---------- Emergency help ----------
+def emergency_contacts(tenant_id: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute("SELECT id, name, account_id, phone FROM emergency_contacts WHERE tenant_id = ? ORDER BY id", (tenant_id,))]
+
+
+def add_emergency_contact(tenant_id: str, name: str, account_id: str, phone: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("INSERT INTO emergency_contacts (tenant_id, name, account_id, phone) SELECT ?, ?, ?, ? "
+                            "WHERE (SELECT COUNT(*) FROM emergency_contacts WHERE tenant_id = ?) < 5",
+                            (tenant_id, name, account_id, phone, tenant_id)).rowcount == 1
+
+
+def delete_emergency_contact(tenant_id: str, contact_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM emergency_contacts WHERE id = ? AND tenant_id = ?", (contact_id, tenant_id)).rowcount == 1
+
+
+def start_sos(tenant_id: str, by_name: str) -> dict:
+    """The one that is already running, or a new one."""
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM sos WHERE tenant_id = ? AND state = 'active'", (tenant_id,)).fetchone()
+        if r:
+            return dict(r)
+        now = int(time.time())
+        i = conn.execute("INSERT INTO sos (tenant_id, by_name, next_at, at) VALUES (?, ?, ?, ?)", (tenant_id, by_name, now, now)).lastrowid
+        return dict(conn.execute("SELECT * FROM sos WHERE id = ?", (i,)).fetchone())
+
+
+def last_sos(tenant_id: str, hours: int = 1) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM sos WHERE tenant_id = ? AND at > ? ORDER BY id DESC LIMIT 1", (tenant_id, int(time.time()) - hours * 3600)).fetchone()
+    return dict(r) if r else None
+
+
+def get_sos(sos_id: int) -> dict | None:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM sos WHERE id = ?", (sos_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def end_sos(sos_id: int, state: str, answered_by: str = "") -> bool:
+    with get_conn() as conn:
+        return conn.execute("UPDATE sos SET state = ?, answered_by = ? WHERE id = ? AND state = 'active'", (state, answered_by, sos_id)).rowcount == 1
+
+
+def due_sos(now: int, wait: int) -> list[dict]:
+    """Alerts whose next contact is due; each is returned once per step."""
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM sos WHERE state = 'active' AND next_at <= ?", (now,))]
+        conn.executemany("UPDATE sos SET step = step + 1, next_at = ? WHERE id = ?", [(now + wait, r["id"]) for r in rows])
+    return rows
+
+
+# ---------- Email check at sign-up ----------
+def new_signup_code(email: str) -> str:
+    """"" when one was sent in the last minute."""
+    now, code = int(time.time()), f"{secrets.randbelow(10**6):06d}"
+    with get_conn() as conn:
+        conn.execute("DELETE FROM signup_codes WHERE expires < ?", (now,))
+        r = conn.execute("SELECT created_at FROM signup_codes WHERE email = ?", (email,)).fetchone()
+        if r and now - r["created_at"] < 60:
+            return ""
+        conn.execute("INSERT OR REPLACE INTO signup_codes (email, code_hash, expires, created_at) VALUES (?, ?, ?, ?)", (email, _sha(code), now + 900, now))
+    return code
+
+
+def use_signup_code(email: str, code: str) -> bool:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM signup_codes WHERE email = ? AND expires > ?", (email, int(time.time()))).fetchone()
+        if not r or r["fails"] >= PAIR_MAX_FAILS:
+            return False
+        if not hmac.compare_digest(r["code_hash"], _sha(code.strip())):
+            conn.execute("UPDATE signup_codes SET fails = fails + 1 WHERE email = ?", (email,))
+            return False
+        conn.execute("DELETE FROM signup_codes WHERE email = ?", (email,))
+        return True

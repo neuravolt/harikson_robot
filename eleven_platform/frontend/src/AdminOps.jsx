@@ -211,7 +211,7 @@ export function AdminLeads({ req, notify }) {
 export function Rollout({ req, notify, r, reload }) {
   const [pct, setPct] = useState(r.rollout)
   useEffect(() => setPct(r.rollout), [r.rollout])
-  const put = async b => { try { await req(`/api/admin/firmware/${r.version}`, { method: 'PUT', body: JSON.stringify(b) }); notify('Saved'); reload() } catch (e) { notify(e.message) } }
+  const put = async b => { try { await req(`/api/admin/firmware/${r.version}?model=${encodeURIComponent(r.model)}`, { method: 'PUT', body: JSON.stringify(b) }); notify('Saved'); reload() } catch (e) { notify(e.message) } }
   return (
     <div className="list-row" style={{ display: 'block', marginTop: 8 }}>
       <div className="between"><b>{r.version}</b><span>{r.paused ? <b style={{ color: 'var(--rose)' }}>Paused</b> : <span className="muted">offered to {r.rollout}% of robots</span>}</span></div>
@@ -284,5 +284,60 @@ export function AdminBilling({ req, notify, token, users }) {
         </table>
       </div>
     </div>
+  )
+}
+
+// ---------- Products: every model we sell ----------
+const CAP = { talk: 'Talk', alarms: 'Alarms', calls: 'Calls', wave: 'Wave', volume: 'Volume', mic: 'Mic off', wake_name: 'Own wake name', power: 'On and off', timer: 'Timer', level: 'Water level', open: 'Open and close' }
+const NEW = { model: '', name: '', kind: 'robot', caps: [], default_name: '', blocked: '', photo: '', isNew: true }
+
+// Shrinks the photo in the browser, so the app loads fast
+async function small(file) {
+  const img = await createImageBitmap(file), k = Math.min(1, 600 / Math.max(img.width, img.height))
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k)
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height)
+  return c.toDataURL('image/webp', 0.85)
+}
+
+export function AdminProducts({ req, notify, onChange }) {
+  const [d, setD] = useState(null)
+  const [f, setF] = useState(null)
+  useEffect(() => { req('/api/admin/products').then(setD).catch(e => notify(e.message)) }, [])
+  const done = (r, say) => { setD({ ...d, products: r.products }); setF(null); notify(say); onChange?.() }
+  if (!d) return <div className="card" style={{ marginTop: 18 }}>Loading…</div>
+  return (
+    <>
+      <div className="card" style={{ marginTop: 18 }}>
+        <div className="card-title"><h3>Products</h3><button className="btn" onClick={() => setF({ ...NEW })}>Add a model</button></div>
+        <p className="muted">Customers never choose a model. The ID on the sticker tells the app which one it is, and the app shows only the buttons that model has. Plugs, pumps and gates can be listed here now; their controls in the app come with the hardware.</p>
+        {d.products.map(p => (
+          <div className="list-row between" key={p.model} style={{ marginTop: 8 }}>
+            {p.photo && <img src={p.photo} alt="" style={{ width: 56, height: 56, objectFit: 'contain' }} />}
+            <div style={{ flex: 1 }}><b>{p.name}</b> <span className="badge">{p.model}</span><div className="muted">{p.made} made. {p.caps.map(c => CAP[c] || c).join(', ') || 'No buttons'}</div></div>
+            <button className="btn ghost" onClick={() => setF({ ...p, blocked: p.blocked.join(', ') })}>Edit</button>
+          </div>
+        ))}
+      </div>
+      {f && (
+        <form className="card" style={{ marginTop: 18, maxWidth: 640 }} onSubmit={async e => {
+          e.preventDefault()
+          const { model, name, kind, caps, default_name, photo } = f
+          try { done(await req(`/api/admin/products/${encodeURIComponent(model.trim())}`, { method: 'PUT', body: JSON.stringify({ name, kind, caps, default_name, photo, blocked: f.blocked.split(',').map(x => x.trim()).filter(Boolean) }) }), 'Saved') } catch (x) { notify(x.message) }
+        }}>
+          <div className="card-title"><h3>{f.isNew ? 'New model' : f.name}</h3></div>
+          <label htmlFor="p-name">Name customers see</label><input id="p-name" required minLength={2} maxLength={40} value={f.name} onChange={e => setF({ ...f, name: e.target.value })} placeholder="Smart plug" />
+          {f.isNew && <><label htmlFor="p-model">Model code (cannot change later)</label><input id="p-model" required pattern="[a-z0-9][a-z0-9\-]{1,29}" value={f.model} onChange={e => setF({ ...f, model: e.target.value.toLowerCase() })} placeholder="smart-plug" /></>}
+          <label htmlFor="p-kind">Type</label><select id="p-kind" value={f.kind} onChange={e => setF({ ...f, kind: e.target.value })}>{[['robot', 'Robot'], ['plug', 'Plug'], ['pump', 'Water pump'], ['light', 'Light'], ['gate', 'Gate']].map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+          <fieldset style={{ border: 0, padding: 0, margin: '14px 0 0' }}><legend className="muted">What it can do</legend>
+            <div className="row">{d.caps.map(c => <label key={c} className="row" style={{ margin: 0, gap: 6, minHeight: 36 }}><input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={f.caps.includes(c)} onChange={e => setF({ ...f, caps: e.target.checked ? [...f.caps, c] : f.caps.filter(x => x !== c) })} />{CAP[c] || c}</label>)}</div></fieldset>
+          <label htmlFor="p-def">First name it gets</label><input id="p-def" maxLength={30} value={f.default_name} onChange={e => setF({ ...f, default_name: e.target.value })} placeholder="Harikson" />
+          <label htmlFor="p-block">Names nobody may use (with commas)</label><input id="p-block" value={f.blocked} onChange={e => setF({ ...f, blocked: e.target.value })} />
+          <label htmlFor="p-photo">Photo</label><input id="p-photo" type="file" accept="image/*" onChange={async e => { const x = e.target.files[0]; if (x) try { const photo = await small(x); setF(o => ({ ...o, photo })) } catch { notify('This photo cannot be opened. Use JPG or PNG.') } }} />
+          {f.photo && <div className="row" style={{ marginTop: 8 }}><img src={f.photo} alt="Product" style={{ height: 120 }} /><button type="button" className="btn ghost" onClick={() => setF({ ...f, photo: '' })}>Remove photo</button></div>}
+          <div className="row" style={{ marginTop: 16 }}><button className="btn">Save</button><button type="button" className="btn ghost" onClick={() => setF(null)}>Cancel</button>
+            {!f.isNew && f.model !== 'harikson' && <button type="button" className="btn danger" onClick={async () => { if (confirm(`Delete ${f.name}?`)) try { done(await req(`/api/admin/products/${f.model}`, { method: 'DELETE' }), 'Deleted') } catch (x) { notify(x.message) } }}>Delete</button>}</div>
+        </form>
+      )}
+    </>
   )
 }

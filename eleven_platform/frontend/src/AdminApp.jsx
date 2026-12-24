@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react'
-import { AdminLeads, AdminAudit, AdminBilling, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
+import { AdminLeads, AdminProducts, AdminAudit, AdminBilling, AdminCost, AdminDesk, AdminStatus, Rollout } from './AdminOps.jsx'
+import AdminSettings from './AdminSettings.jsx'
 import { useTheme } from './theme.jsx'
 import Logo from './Logo.jsx'
 
-const TABS = [['overview', 'Overview'], ['buyers', 'Buyers'], ['support', 'Support'], ['robots', 'Robots'], ['people', 'Users & Money'], ['ai', 'AI'], ['log', 'Log']]
+const TABS = [['overview', 'Overview'], ['buyers', 'Buyers'], ['support', 'Support'], ['robots', 'Robots'], ['products', 'Products'], ['people', 'Users & Money'], ['ai', 'AI'], ['settings', 'Settings'], ['keys', 'Keys'], ['log', 'Log']]
 const when = ts => ts ? new Date(ts * 1000).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 
 // Super admin panel. Its login is separate from the customer app: it lasts 2 hours
@@ -19,8 +20,9 @@ export default function AdminApp() {
   const [llmForm, setLlmForm] = useState({ provider: 'gemini', model: '', base_url: '' })
   const [llmChecks, setLlmChecks] = useState(null)
   const [checking, setChecking] = useState(false)
-  const [adm, setAdm] = useState({ overview: null, robots: [], users: [], releases: [], speech: null })
+  const [adm, setAdm] = useState({ overview: null, robots: [], users: [], releases: [], products: [], speech: null })
   const [fw, setFw] = useState({ file: null, version: '' })
+  const [model, setModel] = useState('harikson')  // for new firmware and new devices
   const [factoryIds, setFactoryIds] = useState('')
   const [factoryOut, setFactoryOut] = useState(null)
   const themePicker = useTheme()
@@ -54,18 +56,18 @@ export default function AdminApp() {
 
   async function loadAdmin() {
     try {
-      const [ov, rb, us, fwl, sp] = await Promise.all([
+      const [ov, rb, us, fwl, sp, pr] = await Promise.all([
         req('/api/admin/overview'), req('/api/admin/robots'), req('/api/admin/users'), req('/api/admin/firmware'),
-        req('/api/admin/speech'),
+        req('/api/admin/speech'), req('/api/admin/products'),
       ])
-      setAdm({ overview: ov, robots: rb.robots, users: us.users, releases: fwl.releases, speech: sp })
+      setAdm({ overview: ov, robots: rb.robots, users: us.users, releases: fwl.releases, products: pr.products, speech: sp })
     } catch (e) { notify(e.message) }
   }
   useEffect(() => {
     if (!token) return
     loadAdmin()
     req('/api/admin/llm').then(showLlm).catch(e => notify(e.message))
-  }, [token])
+  }, [token, tab === 'ai'])
 
   if (!token) {
     return (
@@ -92,6 +94,7 @@ export default function AdminApp() {
     )
   }
 
+  const releases = adm.releases.filter(r => r.model === model)
   const nav = TABS.map(([k, l]) => (
     <button key={k} className={`nav-item ${tab === k ? 'active' : ''}`} aria-current={tab === k ? 'page' : undefined} onClick={() => setTab(k)}>{l}</button>
   ))
@@ -115,7 +118,10 @@ export default function AdminApp() {
           <button className="btn ghost admin-out" onClick={() => signOut()}>Sign Out</button>
         </div>
         {tab === 'buyers' && <AdminLeads req={req} notify={notify} />}
+        {tab === 'products' && <AdminProducts req={req} notify={notify} onChange={loadAdmin} />}
         {tab === 'support' && <AdminDesk req={req} notify={notify} />}
+        {tab === 'settings' && <AdminSettings key="settings" req={req} notify={notify} />}
+        {tab === 'keys' && <AdminSettings key="keys" keys req={req} notify={notify} />}
         {tab === 'log' && <AdminAudit req={req} notify={notify} />}
         {tab === 'ai' && <AdminCost req={req} notify={notify} />}
         {tab === 'overview' && <AdminStatus req={req} notify={notify} />}
@@ -150,7 +156,7 @@ export default function AdminApp() {
                 {llmStatus.providers.map(p => (
                   <option key={p.name} value={p.name}>
                     {{ gemini: 'Google Gemini', claude: 'Anthropic Claude', openai: 'OpenAI', custom: 'Custom LLM (OpenAI-compatible)' }[p.name]}
-                    {p.name !== 'custom' && !p.key_set ? ' (no key on server)' : ''}
+                    {p.name !== 'custom' && !p.key_set ? ' (no key yet)' : ''}
                   </option>
                 ))}
               </select>
@@ -160,7 +166,7 @@ export default function AdminApp() {
                 <label>Base URL (e.g. http://127.0.0.1:11434/v1 for Ollama)</label>
                 <input value={llmForm.base_url} onChange={e => setLlmForm({ ...llmForm, base_url: e.target.value })} />
               </>)}
-              <p style={{ fontSize: 13, opacity: 0.7 }}>API keys stay in the server's /etc/harikson.env, never here. Active now: <b>{llmStatus.active}</b></p>
+              <p style={{ fontSize: 13, opacity: 0.7 }}>API keys are on the Keys page. Active now: <b>{llmStatus.active}</b></p>
               <button className="btn" style={{ marginTop: 8, width: '100%' }} onClick={async () => {
                 try { showLlm(await req('/api/admin/llm', { method: 'PUT', body: JSON.stringify(llmForm) })) }
                 catch (e) { notify(e.message); return }
@@ -205,14 +211,14 @@ export default function AdminApp() {
                 <label>Speech to text (listening)</label>
                 <select value={adm.speech.stt} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, stt: e.target.value } })}>
                   {adm.speech.stt_providers.map(p => <option key={p.name} value={p.name}>
-                    {{ google: 'Google (free)', deepgram: 'Deepgram (paid, faster)', openai: 'OpenAI (paid)' }[p.name]}{p.key_set ? '' : ' (no key on server)'}</option>)}
+                    {{ google: 'Google (free)', deepgram: 'Deepgram (paid, faster)', openai: 'OpenAI (paid)' }[p.name]}{p.key_set ? '' : ' (no key yet)'}</option>)}
                 </select>
               </div>
               <div>
                 <label>Text to speech (robot voice)</label>
                 <select value={adm.speech.tts} onChange={e => setAdm({ ...adm, speech: { ...adm.speech, tts: e.target.value } })}>
                   {adm.speech.tts_providers.map(p => <option key={p.name} value={p.name}>
-                    {{ edge: 'Microsoft Edge voices (free, owner picks)', openai: 'OpenAI voice (paid, same for all)' }[p.name]}{p.key_set ? '' : ' (no key on server)'}</option>)}
+                    {{ edge: 'Microsoft Edge voices (free, owner picks)', openai: 'OpenAI voice (paid, same for all)' }[p.name]}{p.key_set ? '' : ' (no key yet)'}</option>)}
                 </select>
                 {adm.speech.tts === 'openai' && (<>
                   <label>OpenAI voice</label>
@@ -281,6 +287,10 @@ export default function AdminApp() {
               </div>
             </div>}
 
+            {tab === 'robots' && adm.products.length > 1 && <div className="card" style={{ marginTop: 18 }}>
+              <label htmlFor="model" style={{ marginTop: 0 }}>Model, for the firmware and the new devices below</label>
+              <select id="model" value={model} onChange={e => setModel(e.target.value)}>{adm.products.map(p => <option key={p.model} value={p.model}>{p.name} ({p.model})</option>)}</select>
+            </div>}
             {tab === 'robots' && <div className="grid-2" style={{ marginTop: 18 }}>
               <div className="card">
                 <div className="card-title"><h3>Firmware Update (OTA)</h3></div>
@@ -288,14 +298,14 @@ export default function AdminApp() {
                 <label>App .bin file</label>
                 <input type="file" accept=".bin" onChange={e => setFw({ ...fw, file: e.target.files[0] || null })} />
                 <label>Version</label>
-                <input value={fw.version} placeholder={adm.releases[0] ? `higher than ${adm.releases[0].version}` : '0.2.0'} onChange={e => setFw({ ...fw, version: e.target.value })} />
+                <input value={fw.version} placeholder={releases[0] ? `higher than ${releases[0].version}` : '0.2.0'} onChange={e => setFw({ ...fw, version: e.target.value })} />
                 <label>First offer it to</label>
                 <select value={fw.rollout ?? 10} onChange={e => setFw({ ...fw, rollout: Number(e.target.value) })}>
                   {[5, 10, 25, 50, 100].map(n => <option key={n} value={n}>{n}% of robots</option>)}
                 </select>
                 <button className="btn" style={{ marginTop: 12, width: '100%' }} disabled={!fw.file || !fw.version} onClick={async () => {
-                  if (!confirm(`Publish firmware ${fw.version} to ${fw.rollout ?? 10}% of robots?`)) return
-                  const res = await fetch(`/api/admin/firmware?version=${encodeURIComponent(fw.version)}&rollout=${fw.rollout ?? 10}`, {
+                  if (!confirm(`Publish firmware ${fw.version} for ${model} to ${fw.rollout ?? 10}% of them?`)) return
+                  const res = await fetch(`/api/admin/firmware?version=${encodeURIComponent(fw.version)}&rollout=${fw.rollout ?? 10}&model=${encodeURIComponent(model)}`, {
                     method: 'POST', body: fw.file,
                     headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` },
                   })
@@ -305,7 +315,7 @@ export default function AdminApp() {
                   setFw({ file: null, version: '' })
                   loadAdmin()
                 }}>Publish</button>
-                {adm.releases.map(r => <Rollout key={r.version} r={r} req={req} notify={notify} reload={loadAdmin} />)}
+                {releases.map(r => <Rollout key={r.model + r.version} r={r} req={req} notify={notify} reload={loadAdmin} />)}
               </div>
 
               <div className="card">
@@ -314,7 +324,7 @@ export default function AdminApp() {
                 <textarea rows={4} value={factoryIds} placeholder="PR-927A9808" onChange={e => setFactoryIds(e.target.value)} />
                 <button className="btn" style={{ marginTop: 12, width: '100%' }} onClick={async () => {
                   try {
-                    const r = await req('/api/admin/factory', { method: 'POST', body: JSON.stringify({ device_ids: factoryIds.split(/[\s,]+/).filter(Boolean) }) })
+                    const r = await req('/api/admin/factory', { method: 'POST', body: JSON.stringify({ device_ids: factoryIds.split(/[\s,]+/).filter(Boolean), model }) })
                     setFactoryOut(r.robots); setFactoryIds(''); loadAdmin()
                   } catch (e) { notify(e.message) }
                 }}>Add to Inventory</button>

@@ -16,15 +16,20 @@
     <main class="plain">
       <a href="/">Harikson home</a>
       <h1>What we store and why</h1>
-      <p>This page describes how the Harikson robot and app handle your data. Last changed 22 December 2026.</p>
+      <p>This page describes how the Harikson robot and app handle your data. Last changed 24 December 2026.</p>
 
       <h2>What we store</h2>
       <ul>
         <li><b>Your account:</b> email, name, home city and a scrambled (hashed) password.</li>
         <li><b>What you say to the robot:</b> the text of your question and its answer. We don’t keep the sound of ordinary questions.</li>
-        <li><b>What you ask it to keep:</b> memories, lists, alarms, routines and family profiles.</li>
+        <li><b>What you ask it to keep:</b> memories, lists, calendar events, alarms, routines and family profiles. Only you see your events, unless you share one with your home.</li>
+        <li><b>What it learns about you:</b> once a day it may note likes, habits, family names, dates or health needs you mentioned. It asks you before it keeps them, unless you choose otherwise, and it always asks about health. To find them, the text of your chats goes to the AI company again. If you say no to one, we keep only a scrambled fingerprint of it, so it is not suggested again. A child’s own chats are never used for this.</li>
         <li><b>Messages, recordings and shared files:</b> voice messages, and the photos and files you add to a circle. Members of that circle can see what is shared there.</li>
         <li><b>Calls:</b> who, when and how long. We don’t record the call.</li>
+        <li><b>Your mobile number</b>, if you add it, so that people who have it can find you. You can switch that off or remove the number.</li>
+        <li><b>Google Calendar</b>, if you connect it: only an encrypted key to read it. We read event names, times and places when you open Today or ask for them. We never change your calendar, and we don’t save the events in it.</li>
+        <li><b>Swiggy Instamart</b>, if you connect it: an encrypted key, the short name of your delivery address (for example Home) and how much you spent today. What you ask to order, and a new address you add, go to Swiggy. If you search for an address or tap Use my current location, the words or the place go to an address service (Photon by komoot, India Post list) without your name. We do not keep your location. Your cart, prices and orders are shown to you, not saved by us and not given to the AI company. Product pictures load from Swiggy.</li>
+        <li><b>Plugs, lights and pumps:</b> their name, room, daily time, and whether they are on.</li>
         <li><b>Your robot:</b> its ID, software version and connection history.</li>
         <li><b>Payments:</b> plan, amount and invoice. Card and UPI details go to the payment company, not to us.</li>
         <li><b>Buy now queue:</b> the name, mobile number and city you give us, so that we can call or WhatsApp you about Harikson. Tell us when we do, and we delete them.</li>
@@ -36,6 +41,8 @@
         <li><b>Speech to text:</b> the sound of your question goes to Google, or to Deepgram or OpenAI if we switch to them.</li>
         <li><b>Answers:</b> the text goes to the AI company we use at the time: Google, Anthropic, OpenAI or a model we run ourselves.</li>
         <li><b>The robot’s voice:</b> the text of the answer goes to Microsoft or OpenAI to be spoken.</li>
+        <li><b>Calendar events</b> read aloud by the robot go to the same voice company as any other answer. They are not used for advertising, sold, or used to train AI. Our use of information from Google follows the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use rules.</li>
+        <li><b>SMS codes:</b> your mobile number goes to MSG91, who send the code.</li>
         <li><b>Weather:</b> your city’s name goes to wttr.in.</li>
         <li><b>Payments:</b> Cashfree.</li>
         <li><b>This website’s lettering</b> loads from Google Fonts, which sees your IP address.</li>
@@ -47,7 +54,9 @@
         <li>With the microphone on, the robot waits for its name, or a press of its button, before it sends what you say to our server.</li>
         <li>Each family member can keep a private memory of their own.</li>
         <li>Clear your conversation history and delete any memory in the app.</li>
+        <li>Switch off learning from your chats, or forget all it noticed, under Profile, What it knows about you.</li>
         <li>Download your data, or delete your account, under Personalize in the app.</li>
+        <li>Disconnect Google Calendar or Swiggy under Connected apps in the app. We then delete our key and tell them to cancel it.</li>
         <li>Files deleted from a circle can be restored for 30 days, then they are removed.</li>
       </ul>
       <p>Backup copies are made every night, so deleted data can stay in a backup for about 30 days.</p>

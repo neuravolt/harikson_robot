@@ -1,6 +1,6 @@
 // Harikson portal service worker: makes the app installable and opens it
 // offline (shows the last loaded screens; live data needs the internet).
-const CACHE = 'harikson-v4'
+const CACHE = 'harikson-v18'
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/app/', '/manifest.json', '/icon-192.png'])))

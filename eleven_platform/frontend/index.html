@@ -6,7 +6,7 @@
     <title>Harikson, the talking robot for your family</title>
     <meta name="description" content="A small home robot that talks in English and Hindi, sets alarms, remembers what you tell it, and calls your family's robots." />
     <meta property="og:title" content="Harikson, the talking robot for your family" />
-    <meta property="og:description" content="Talks in English and Hindi, sets alarms, remembers what you tell it, and calls your family's robots." />
+    <meta property="og:description" content="A small home robot that talks in English and Hindi, sets alarms, remembers what you tell it, and calls your family's robots." />
     <meta property="og:image" content="https://harikson.neuravolt.in/icon-512.png" />
     <meta property="og:url" content="https://harikson.neuravolt.in/" />
     <link rel="canonical" href="https://harikson.neuravolt.in/" />
@@ -288,7 +288,7 @@
         }, { passive: true })
 
         // Buy now: join the queue
-        const buy = $('buy'), form = $('buyf'), err = $('buye'), send = form.querySelector('.btn')
+        const buy = $('buy'), form = $('buyf'), err = $('buye'), send = form.querySelector('.btn'), label = send.textContent
         document.querySelectorAll('[data-buy]').forEach(b => b.addEventListener('click', () => buy.showModal()))
         $('buyx').addEventListener('click', () => buy.close())
         buy.addEventListener('mousedown', e => { if (e.target === buy) buy.close() })
@@ -303,7 +303,7 @@
             $('place').textContent = d.place; $('onphone').textContent = body.phone
             form.hidden = true; $('buyok').hidden = false; $('buyok').focus()
           } catch (x) { err.textContent = x instanceof TypeError ? 'No connection. Check your internet and try again.' : x.message }
-          send.disabled = false; send.textContent = 'Join the queue'
+          send.disabled = false; send.textContent = label
         })
       }
     </script>

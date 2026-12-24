@@ -1,6 +1,6 @@
 """Cashfree Payment Gateway (orders API, prepaid plans).
 
-Env: CASHFREE_APP_ID, CASHFREE_SECRET, CASHFREE_ENV (sandbox | production, default sandbox),
+Admin panel, Keys (or env): CASHFREE_APP_ID, CASHFREE_SECRET, CASHFREE_ENV (sandbox | production, default sandbox),
      CASHFREE_API_VERSION (default 2025-01-01).
 Flow: create order -> portal opens Cashfree checkout -> payment confirmed ONLY by the server
 (webhook with a valid signature, or GET order = PAID), never by the browser redirect alone.
@@ -13,15 +13,17 @@ import os
 
 import requests
 
+import settings
+
 HTTP = requests.Session()
 
 
 def configured() -> bool:
-    return bool(os.environ.get("CASHFREE_APP_ID") and os.environ.get("CASHFREE_SECRET"))
+    return bool(settings.get("CASHFREE_APP_ID") and settings.get("CASHFREE_SECRET"))
 
 
 def mode() -> str:
-    return "production" if os.environ.get("CASHFREE_ENV") == "production" else "sandbox"
+    return "production" if settings.get("CASHFREE_ENV") == "production" else "sandbox"
 
 
 def _base() -> str:
@@ -29,8 +31,8 @@ def _base() -> str:
 
 
 def _headers() -> dict:
-    return {"x-client-id": os.environ.get("CASHFREE_APP_ID", ""),
-            "x-client-secret": os.environ.get("CASHFREE_SECRET", ""),
+    return {"x-client-id": settings.get("CASHFREE_APP_ID"),
+            "x-client-secret": settings.get("CASHFREE_SECRET"),
             "x-api-version": os.environ.get("CASHFREE_API_VERSION", "2025-01-01"),
             "Content-Type": "application/json"}
 
@@ -67,7 +69,7 @@ def refund(order_id: str, refund_id: str, amount: float, note: str) -> dict:
 
 def signature_ok(raw_body: bytes, timestamp: str, signature: str) -> bool:
     """base64(HMAC-SHA256(timestamp + raw body, client secret)), as in Cashfree's code samples."""
-    secret = os.environ.get("CASHFREE_SECRET", "")
+    secret = settings.get("CASHFREE_SECRET")
     if not secret or not timestamp or not signature:
         return False
     mac = hmac.new(secret.encode(), timestamp.encode() + raw_body, hashlib.sha256).digest()

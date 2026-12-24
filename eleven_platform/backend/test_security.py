@@ -286,6 +286,93 @@ assert "take medicine" in tool("list_alarms", {}) and tool("list_alarms", {"kind
 assert tool("cancel_alarm", {"time": "6:30"}) == "Cancelled."
 assert "could not find" in tool("cancel_alarm", {"time": "07:45"})
 assert tool("add_to_list", {"item": "milk", "list": "todo"}) == "Added milk to your to-do list."
+assert tool("my_list", {"action": "read", "list": "todo"}) == "Your to-do list has 1: milk." and tool("my_list", {"action": "read"}) == "Your shopping list is empty."
+for x in ("Amul milk", "milk powder", "rice"): tool("add_to_list", {"item": x})
+assert tool("my_list", {"action": "read"}) == "Your shopping list has 3: Amul milk, milk powder, rice."
+assert tool("my_list", {"action": "remove", "item": "milk"}).startswith("Which one") and "not on your" in tool("my_list", {"action": "remove", "item": "ice"}) and "not on your" in tool("my_list", {"action": "remove"})
+assert tool("my_list", {"action": "remove", "item": "amul milk"}) == "I took Amul milk off your shopping list." and tool("my_list", {"action": "remove", "item": "milk", "list": "todo"}) == "I took milk off your to-do list."
+# one kind only: "cancel the timer" leaves the 9 o'clock medicine, and an alarm at 9 is not that medicine
+tool("set_timer", {"seconds": 600}); tool("set_alarm", {"time": "21:05", "kind": "medicine", "label": "BP tablet"}); tool("set_alarm", {"time": "21:05", "kind": "alarm"})
+assert "9 minutes" in tool("list_alarms", {"kind": "timer"}) or "10 minutes left" in tool("list_alarms", {"kind": "timer"})
+assert tool("cancel_alarm", {"all": True, "kind": "timer"}).startswith("Cancelled") and tool("cancel_alarm", {"all": True, "kind": "timer"}) == "You have no timer set."
+assert tool("cancel_alarm", {"time": "21:05", "kind": "alarm"}) == "Cancelled." and "BP tablet" in tool("list_alarms", {"kind": "reminder"}) and tool("cancel_alarm", {"time": "21:05", "kind": "alarm"}) == "You have no alarm set at that time."
+assert tool("set_alarm", {"time": "21:10", "kind": "reminder", "label": "gas band karna"}).endswith(": gas band karna.")
+# Tomorrow's weather: the right day, and only the hours that are still to come
+sky = lambda d, *rain: {"date": d, "maxtempC": "26", "mintempC": "16", "hourly": [{"time": str(i * 300), "chanceofrain": str(r), "weatherDesc": [{"value": "Clear "}]} for i, r in enumerate(rain)]}  # noqa: E731
+week = [sky("2026-12-24", 90, 0, 0, 0, 0, 0, 0, 5), sky("2026-12-25", 0, 0, 0, 0, 70, 0, 0, 0), sky("2026-12-26", 0, 0, 0, 0, 0, 0, 40, 0)]
+at = server.datetime(2026, 12, 24, 14, 0)
+assert server.say_forecast("Delhi", week, "tomorrow", at) == "Tomorrow in Delhi: clear, 16 to 26 degrees Celsius. It will probably rain, the chance is 70 percent."
+assert "unlikely, the chance is 5 percent" in server.say_forecast("Delhi", week, "today", at) and "It may rain, the chance is 40" in server.say_forecast("Delhi", week, "day_after", at) and server.say_forecast("Delhi", week, "today", at.replace(hour=23))
+# The weather card in the app
+week[1]["hourly"][5]["weatherDesc"][0]["value"] = "Smoky haze"  # 3 o'clock: Noon shows 12 o'clock, like the big picture
+week[0]["hourly"][4]["weatherDesc"][0]["value"] = "Patchy rain nearby"
+now_ = {"current_condition": [{"temp_C": "17", "FeelsLikeC": "16", "weatherDesc": [{"value": "Smoke"}]}], "nearest_area": [{"longitude": "77.2", "areaName": [{"value": "Delhi"}]}], "weather": week}
+v = server.weather_view("Delhi", now_, "", at)
+assert (v["temp"], v["feels"], v["kind"], v["rain"], v["high"], v["low"]) == (17, 16, "fog", 5, 26, 16) and [d["kind"] for d in v["days"]] == ["rain", "sun", "sun"], v
+v = server.weather_view("Delhi", now_, "tomorrow", at)
+assert v["date"] == "2026-12-25" and v["rain"] == 70 and [(p["name"], p["kind"], p["rain"]) for p in v["parts"]] == [("Morning", "sun", 0), ("Noon", "sun", 70), ("Evening", "sun", 0), ("Night", "moon", 0)], v
+assert [p["name"] for p in server.weather_view("Delhi", now_, "today", at.replace(hour=19))["parts"]] == ["Evening", "Night"]
+class Sky:
+    def raise_for_status(self): pass
+    def json(self): return now_
+real_get, real_dt = server.requests.get, server.datetime
+class Then(real_dt):
+    @classmethod
+    def now(cls, tz=None): return real_dt(2026, 12, 24, 14, 0, tzinfo=tz)
+server.requests.get, server.datetime = lambda *a, **k: Sky(), Then
+shown = []; assert server.fetch_weather_sync("weather", "Delhi", "", shown).startswith("In Delhi, it is 17") and shown[0]["text"].startswith("In Delhi")
+bad_, now_["weather"] = now_["weather"], []; shown = []
+assert server.fetch_weather_sync("weather", "Delhi", "", shown).startswith("In Delhi, it is 17") and shown == []  # no card, but still the words
+now_["weather"] = bad_
+r = c.post("/api/chat", json={"text": "kal barish hogi kya"}, headers=BOSS).json(); assert r["weather"][0]["when"] == "tomorrow" and r["weather"][0]["text"] == r["reply"], r
+assert "weather" not in c.post("/api/chat", json={"text": "12 times 12"}, headers=BOSS).json()
+# "weather in Mumbai and should I wear a jacket": the AI looks it up, then answers all of it. If it cannot, the weather is the answer
+asked = []
+def two_steps(cfg, system, turns, tools=None):
+    asked.append((system, turns, tools))
+    return iter([{"tool": "get_weather", "args": {"city": "Mumbai"}}] if tools else ["No jacket needed, ", "it is 17 degrees."])
+was, llm.quick_reply = llm.quick_reply, two_steps
+r = c.post("/api/chat", json={"text": "weather in mumbai and should i wear a jacket"}, headers=BOSS).json()
+assert r["reply"] == "No jacket needed, it is 17 degrees." and r["weather"][0]["place"] == "Mumbai" and len(asked) == 2 and "In Mumbai, it is 17" in asked[1][0] and asked[1][1][-1]["content"].endswith("jacket"), r
+def limit(cfg, system, turns, tools=None):
+    if tools: return iter([{"tool": "get_weather", "args": {"city": "Mumbai"}}])
+    raise ValueError("limit")
+llm.quick_reply = limit
+assert [t["name"] for t in asked[0][2] if t.get("must")] == ["get_weather"]  # Gemini may not guess it
+assert c.post("/api/chat", json={"text": "weather in mumbai and should i wear a jacket"}, headers=BOSS).json()["reply"].startswith("In Mumbai, it is 17")
+llm.quick_reply = was
+server.requests.get, server.datetime = real_get, real_dt
+r = c.post("/api/chat", json={"text": "wave your hand"}, headers=BOSS).json(); assert "robot" in r["reply"] and not r["did"], r  # no robot is on: says so
+# "make it 6": the name, the day and the repeat stay
+day2 = (server.datetime.now(server.IST) + server.timedelta(days=2)).strftime("%Y-%m-%d")
+tool("set_alarm", {"time": "17:03", "date": day2, "kind": "reminder", "label": "dentist"})
+r = tool("change_alarm", {"time": "17:03", "new_time": "18:04"}); assert r.startswith("Changed: dentist is now at 6:04 PM"), r
+a_ = [a for a in db.list_alarms(boss_tid) if a["label"] == "dentist"]; assert len(a_) == 1 and server.datetime.fromtimestamp(a_[0]["trigger_at"], server.IST).strftime("%Y-%m-%d %H:%M") == day2 + " 18:04" and a_[0]["kind"] == "reminder"
+assert "could not find" in tool("change_alarm", {"time": "17:03", "new_time": "18:04"}) and "understand" in tool("change_alarm", {"time": "18:04", "new_time": "99:00"}) and any(a["label"] == "dentist" for a in db.list_alarms(boss_tid))
+assert tool("change_event", {"title": "dentist", "new_time": "19:05"}).startswith("Changed: dentist is now at 7:05 PM") and "calendar" in tool("change_event", {"title": "plumber", "new_time": "19:05"})
+assert tool("cancel_event", {"title": "Dentist"}) == "Cancelled: dentist." and not any(a["label"] == "dentist" for a in db.list_alarms(boss_tid))
+# Some weekdays, and no "today, every day"
+r = tool("set_alarm", {"time": "07:00", "kind": "alarm", "days": ["fri", "mon", "x"]}); assert r == "Alarm set for 7:00 AM every Monday, Friday.", r
+a_ = next(a for a in db.list_alarms(boss_tid) if a["days"]); assert a_["days"] == "15" and time.gmtime(a_["trigger_at"] + 19800).tm_wday in (0, 4) and not a_["repeat_daily"]; db.delete_alarm(boss_tid, a_["id"])
+assert tool("set_alarm", {"time": "07:00", "kind": "alarm", "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}) == "Alarm set for 7:00 AM every day."; db.delete_alarm(boss_tid, next(a for a in db.list_alarms(boss_tid) if a["repeat_daily"])["id"])
+# Hindi from an AI that does not name its charset
+raw = server.requests.Response(); raw.status_code, raw.raw = 200, __import__("io").BytesIO('data: {"x": "नमस्ते é"}\n\n'.encode()); raw.headers["Content-Type"] = "text/event-stream"
+raw.encoding = server.requests.utils.get_encoding_from_headers(raw.headers); assert list(llm._sse_json(raw)) == [{"x": "नमस्ते é"}]
+# These never ask the AI
+def no_ai(*a, **k): raise AssertionError("the AI was asked")
+def without_ai(text, history=()):
+    async def go():
+        q = asyncio.Queue()
+        await asyncio.to_thread(server.stream_llm_sentences_sync, text, list(history), boss, q, asyncio.get_running_loop(), 70)
+        out = []
+        while (x := await q.get()) is not None: out.append(x)
+        return out
+    was, llm.quick_reply = llm.quick_reply, no_ai
+    try: return asyncio.run(go())
+    finally: llm.quick_reply = was
+assert without_ai("What is 12 times 12?") == ["12 times 12 is 144."] and without_ai("what's on my shopping list")[0]["tool"] == "my_list" and without_ai("remind me to call mummy at 6 pm")[0]["args"]["label"] == "call mummy"
+old = {"user_text": "weather", "reply_text": "It is hot.", "created_at": time.time()}
+assert without_ai("say that again", [old]) == ["It is hot."] and without_ai("say that again", [{**old, "reply_text": "I read out the calendar."}]) != ["I read out the calendar."] and without_ai("say that again", [{**old, "created_at": 5}]) != ["It is hot."]
 assert tool("gesture", {"name": "raise"}) == "Sure!" and ws.sent[-1]["name"] == "raise"
 assert tool("no_such_tool", {}) == ""
 assert tool("cancel_alarm", {"all": True}).startswith("Cancelled")
@@ -322,6 +409,13 @@ assert list(llm.stream_reply({"provider": "openai"}, "s", [], server.TOOLS)) == 
 llm.HTTP.post = lambda *a, **k: FakeResp([
     'data: {"candidates":[{"content":{"parts":[{"text":"Sure. "},{"functionCall":{"name":"gesture","args":{"name":"wave"}}}]}}]}'])
 assert list(llm.stream_reply({"provider": "gemini"}, "s", [], server.TOOLS)) == ["Sure. ", {"tool": "gesture", "args": {"name": "wave"}}]
+sent, plain_post = [], llm.HTTP.post
+llm.HTTP.post = lambda *a, **k: sent.append(k["json"]) or plain_post()
+must = [{**t, "must": True} if t["name"] == "get_weather" else t for t in server.TOOLS]
+for p_ in ("gemini", "openai"): list(llm.stream_reply({"provider": p_}, "s", [], must)); list(llm.stream_reply({"provider": p_}, "s", [], server.TOOLS))
+assert sent[0]["toolConfig"]["functionCallingConfig"] == {"mode": "ANY", "allowedFunctionNames": ["get_weather"]} and "toolConfig" not in sent[1]
+assert sent[2]["tool_choice"]["function"]["name"] == "get_weather" and "tool_choice" not in sent[3] and '"must"' not in json.dumps(sent)
+llm.HTTP.post = plain_post
 
 # Super admin panel: admins only; firmware upload checked like release.py
 for path in ("/api/admin/overview", "/api/admin/users", "/api/admin/robots", "/api/admin/firmware"):
@@ -681,7 +775,7 @@ r = c.get(f"/api/messages/{vm['id']}/audio", headers=W)
 assert r.status_code == 200 and r.content[:4] == b"RIFF" and len(r.content) > 100000
 assert c.get(f"/api/messages/{vm['id']}/audio", headers=V).status_code == 404   # sender's id space is not the recipient's
 assert c.get(f"/api/messages/{vm['id']}/audio", headers=X).status_code == 404
-assert c.post(f"/api/messages/{vm['id']}/remind", json={}, headers=W).status_code == 404   # no robot yet
+assert c.post(f"/api/messages/{vm['id']}/remind", json={}, headers=W).status_code == 200   # no robot yet: the phone reminds
 assert c.put("/api/tenant/away", json={"on": True, "note": "back at 6"}, headers=W).status_code == 200
 wname = db.get_tenant_by_id(tW)["owner_name"]
 db.update_circle(cid, name="Batch 26")

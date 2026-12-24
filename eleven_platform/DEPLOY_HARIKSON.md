@@ -75,7 +75,7 @@ OpenAI, or a custom OpenAI-compatible server (Ollama, vLLM: give its base URL, e
 `http://127.0.0.1:11434/v1`). **Check All Providers** sends one short real question
 to each provider that has a key and shows time to first word and total time.
 
-Keys and admins live only in `/etc/harikson.env`, never in the database or portal:
+Service keys can be typed in the admin panel under Keys (stored encrypted, work at once); a key there wins over the same one in `/etc/harikson.env`. Only in the file: `ELEVEN_JWT_SECRET` (the panel's keys are locked with it: change it and they must be typed again), `HARIKSON_ADMIN_EMAILS` and `HARIKSON_BACKUP_KEY`:
 ```bash
 HARIKSON_ADMIN_EMAILS=you@example.com      # comma-separated portal accounts
 GEMINI_API_KEY=...       ANTHROPIC_API_KEY=...

@@ -22,7 +22,15 @@ jobs:
         run: pip install -r requirements.txt httpx
       - name: Security checks
         working-directory: eleven_platform/backend
-        run: python test_security.py
+        run: |
+          python test_security.py
+          python test_home.py
+          python test_backup.py
+          python test_settings.py
+          python test_brain.py
+          python test_hindi.py
+          python test_events.py
+          python test_swiggy.py
       - name: Robot calls (simulated robots, current and older firmware)
         working-directory: eleven_platform/backend
         run: |
