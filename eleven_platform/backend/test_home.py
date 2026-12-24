@@ -146,6 +146,7 @@ assert t() == {"online": True, "ready": False, "heard": 0}
 st.update(wake="kira", wakes=3); assert t() == {"online": True, "ready": True, "heard": 3}
 SCREENS = "".join(p.read_text() for p in Path(__file__).parent.parent.joinpath("frontend", "src").glob("*.jsx") if not p.name.startswith("Admin"))
 for w in re.findall(r"\[(.+?)\]", server.APP_GUIDE): assert w in SCREENS, f"the app has no “{w}” any more: change APP_GUIDE"
+assert "मुझे यह पक्का नहीं पता" in server.APP_GUIDE and "no camera and no battery" in server.APP_GUIDE  # facts and a way to say "not sure", instead of a guess
 assert "[" not in server._system_prompt(db.get_tenant_by_id(tO)) and "they can change it" in server._system_prompt(db.get_tenant_by_id(tO))
 assert "You are Kira" in server._system_prompt({**db.get_tenant_by_id(tO), "robot_name": "Kira"})
 
