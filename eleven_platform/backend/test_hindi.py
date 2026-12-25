@@ -72,4 +72,24 @@ for voice in ("hi-IN-SwaraNeural", "en-IN-NeerjaNeural"):
         for text, own in (("Attention! Your alarm for Alarm is ringing now.", False), ("Cancelled.", True)):
             asyncio.run(server.push_tts_to_device("R", text, as_is=own))
 assert heard == ["अलार्म बज रहा है।", "Cancelled.", "Attention! Your alarm for Alarm is ringing now.", "Cancelled."], heard
+# Hindi letters with an English voice: that voice is silent, so the Hindi one of the same kind speaks. A dropped connection is tried once more
+import speech  # noqa: E402
+used, drop = [], [0]
+
+
+class _Edge:
+    def __init__(self, text, voice, **k): used.append(voice)
+    async def stream(self):
+        if drop[0]: drop[0] -= 1; raise ConnectionError
+        yield {"type": "audio", "data": b"x"}
+
+
+async def _voice(text, voice): return b"".join([c async for c in speech._edge_mp3(text, voice)])
+with mock.patch.object(speech.edge_tts, "Communicate", _Edge):
+    for text, voice in (("मैं ठीक हूँ", "en-IN-NeerjaNeural"), ("Hello, आपका alarm", "en-IN-PrabhatNeural"), ("I am fine", "en-IN-NeerjaNeural"), ("मैं ठीक हूँ", "hi-IN-MadhurNeural")): assert asyncio.run(_voice(text, voice)) == b"x"
+    assert used == ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "en-IN-NeerjaNeural", "hi-IN-MadhurNeural"], used
+    drop[0] = 1; assert asyncio.run(_voice("Hello", "en-IN-NeerjaNeural")) == b"x"
+    drop[0] = 2
+    try: asyncio.run(_voice("Hello", "en-IN-NeerjaNeural")); assert False
+    except ConnectionError: pass
 print("all Hindi checks passed")

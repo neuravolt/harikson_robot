@@ -9,6 +9,7 @@ import asyncio
 import io
 import logging
 import os
+import re
 
 import edge_tts
 import requests
@@ -102,9 +103,19 @@ def transcribe(wav: bytes, lang: str, cfg: dict) -> str:
 
 # ---------- text to speech: MP3 pieces as they arrive ----------
 async def _edge_mp3(text: str, voice: str):
-    async for ch in edge_tts.Communicate(text, voice, rate=EDGE_RATE).stream():
-        if ch["type"] == "audio":
-            yield ch["data"]
+    if re.search("[\u0900-\u097f]", text) and not voice.startswith("hi-IN"):  # an English voice is silent on Hindi letters
+        voice = "hi-IN-MadhurNeural" if "Prabhat" in voice else "hi-IN-SwaraNeural"
+    for last in (False, True):
+        sent = False
+        try:
+            async for ch in edge_tts.Communicate(text, voice, rate=EDGE_RATE).stream():
+                if ch["type"] == "audio":
+                    sent = True
+                    yield ch["data"]
+            return
+        except Exception:  # the free service drops a connection now and then: once more, unless some of it was already heard
+            if sent or last:
+                raise
 
 
 async def _openai_mp3(text: str, openai_voice: str, lang: str):
