@@ -176,6 +176,23 @@ assert c.put(f"/api/memories/{mid}", json={"text": "x"}, headers=P).status_code 
 assert "set_volume" not in (ok(talk(K, "louder", ["No."])) and seen[-1][2])
 assert "ask a parent" in ok(talk(K, "tell mummy", call("send_message", to="Mummy", message="hi")))["reply"]
 ok(c.delete("/api/chat", headers=O)); assert "vikram-secret" in hist(P) and "secret-one" not in hist(O)
+# ---------- Songs in the app ----------
+asked = []
+def _find(song, child=False): asked.append((song, child)); return [] if "nothing" in song else ["a" * 11, "b" * 11]
+real_find, server.find_songs_sync = server.find_songs_sync, _find
+r = ok(talk(O, "can you play Banjara", call("play_song", song="Banjara; <b>")))
+assert r["song"] == {"name": "Banjara b", "ids": ["a" * 11, "b" * 11]} and r["reply"] == "Playing Banjara b.", r
+assert "play_song" in seen[-1][2] and "call play_song" in seen[-1][0] and "cannot play music" not in seen[-1][0]
+n = len(said); r = ok(talk(O, "one more", call("play_song", song="Kesariya"), private=False)); time.sleep(0.1); assert r["song"] and len(said) == n  # the phone plays it, the robot stays quiet
+assert ok(talk(K, "a rhyme please", call("play_song", song="Lakdi ki kathi")))["song"] and asked[-1][1] is True
+assert "song" not in ok(talk(O, "xx", call("play_song", song="nothing here"))) and "song" not in ok(talk(O, "music", call("play_song", song="")))
+from unittest import mock as _m  # noqa: E402
+get_ = server.settings.get
+with _m.patch.object(server.settings, "get", lambda k: False if k == "F_MUSIC" else get_(k)): assert "song" not in ok(talk(O, "again", call("play_song", song="Kesariya")))
+assert "play_song" not in {t["name"] for t in server.TOOLS}  # the robot has its own way
+rows_ = "\n".join(["a" * 11 + "\t200.0\tGood", "b" * 11 + "\t20\tShort", "c" * 11 + "\tNA\tLive", "d" * 11 + "\t9000\tMix", "bad\t200\tx", "e" * 11 + "\t180\tTab\there"])
+with _m.patch.object(server.subprocess, "run", return_value=_m.Mock(stdout=rows_)): assert real_find("x") == ["a" * 11, "e" * 11]
+with _m.patch.object(server.subprocess, "run", side_effect=OSError): assert real_find("x") == []
 # ---------- What it learns about each person ----------
 now_ = int(time.time()); mems_of = lambda h: {m["text"]: m for m in ok(c.get("/api/memories", headers=h))["memories"]}  # noqa: E731
 pidP = next(p["id"] for p in db.profiles(tO) if p["account_id"] == tP); pidK = next(p["id"] for p in db.profiles(tO) if p["account_id"] == tK)

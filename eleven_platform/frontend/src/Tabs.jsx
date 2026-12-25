@@ -3,6 +3,7 @@ import { Bot, Btn, Chips, Fld, Ic, Nav, Rnd, Row, Seg, Sub, Sw, Top, Wait, ago, 
 import { OrderCard } from './Grocery.jsx'
 import { useVoice } from './Voice.jsx'
 import { WeatherCard } from './Weather.jsx'
+import { Song } from './Song.jsx'
 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const today0 = () => new Date().setHours(0, 0, 0, 0) / 1000
@@ -103,6 +104,7 @@ export function Home() {
 
 // ---------- Talk ----------
 const DID = { set_alarm: 'Saved in Today', set_timer: 'Timer started', cancel_alarm: 'Alarm cancelled', change_alarm: 'Saved in Today', add_to_list: 'Added to the list', my_list: 'Lists', send_message: 'Message', remember: 'Saved in What I remember', forget: 'Forgotten', goals: 'Goals', calendar_events: 'Calendar', add_event: 'Saved in Calendar', change_event: 'Calendar changed', cancel_event: 'Removed from Calendar', order_groceries: 'Powered by Instamart', grocery_status: 'Powered by Instamart', smart_home: 'Switched', medicine_taken: 'Medicine', plan_reunion: 'Reunion', vote_reunion: 'Reunion', fix_reunion: 'Reunion', emergency_help: 'Emergency help', set_volume: 'Volume', gesture: 'Robot', mute_mic: 'Microphone', start_call: 'Call' }
+const HUSH = /^(?:ok(?:ay)? )?(?:please )?(?:stop|pause|band karo|bas|(?:stop|pause) (?:the |this )?(?:music|song)|(?:gaana|gana|music|song) band (?:karo|kar do)|बस|बंद करो|(?:गाना|म्यूज़िक|म्यूजिक) बंद (?:करो|कर दो))[.!।]?$/i   // ends the song, no need to ask the server
 const OLD_ORDER = 'I talked with them about an Instamart order.'   // what the server saves instead of Swiggy's details (kept_reply)
 export function Talk({ ask }) {
   const { req, act, robot, me, home, token, notify } = useApp()
@@ -121,13 +123,14 @@ export function Talk({ ask }) {
   async function send(q, spoken) {
     q = q.trim(); if (!q || busy) return ''
     let said = ''
+    if (playing && HUSH.test(q)) { setText(''); hush(); return '' }
     if (aloud && !spoken) v.unlock()
     setText(''); setBusy(q)
     try {
       const r = await req('/api/chat', { method: 'POST', body: JSON.stringify({ text: q, private: only || !on, device_id: robot?.device_id || '' }) })
-      setH(o => ({ turns: [...(o?.turns || []), { id: `n${Date.now()}`, you: q, did: r.did, choose: r.card?.order ? undefined : r.choose, card: r.card, sky: r.weather, reply: (r.weather || []).reduce((x, w) => x.replace(w.text, ''), r.reply).trim() }] }))
-      said = r.reply
-      if (aloud && !spoken && here) v.speak(said)
+      setH(o => ({ turns: [...(o?.turns || []), { id: `n${Date.now()}`, you: q, did: r.did, choose: r.card?.order ? undefined : r.choose, card: r.card, sky: r.weather, song: r.song, reply: (r.weather || []).reduce((x, w) => x.replace(w.text, ''), r.reply).trim() }] }))
+      said = r.song ? null : r.reply   // a song: no talking over it, and the microphone would only hear the music
+      if (said && aloud && !spoken && here) v.speak(said)
     } catch (e) { said = e.message; setH(o => ({ turns: [...(o?.turns || []), { id: `n${Date.now()}`, you: q, reply: e.message }] })) }
     setBusy('')
     return said
@@ -135,6 +138,8 @@ export function Talk({ ask }) {
   // An order that still waits, or is on its way, comes back when the chat is opened again
   useEffect(() => { if (h && home.me.role !== 'minor') req('/api/order').then(c => { if (c.order || c.placed) setH(o => o.turns.some(t => t.card) ? o : { turns: [...o.turns, { id: 'order', reply: c.order?.text || 'Your Instamart order', card: c }] }) }).catch(() => {}) }, [!!h])
   const last = h?.turns.findLastIndex(t => t.card)   // only the newest card can be tapped, older ones are words
+  const tune = h?.turns.findLastIndex(t => t.song), playing = tune >= 0   // one song at a time
+  const hush = () => setH(o => ({ turns: o.turns.map(t => t.song ? { ...t, song: undefined } : t) }))
   const seen = h?.turns.findLastIndex(t => t.reply === OLD_ORDER)
   const cart = async () => { setBusy('See my cart'); const c = await act('/api/order/cart', 'POST'); setBusy(''); if (c) setH(o => ({ turns: [...o.turns, { id: `n${Date.now()}`, you: 'See my cart', reply: c.order.text, card: c }] })) }
   const setCard = c => setH(o => ({ turns: o.turns.map((t, n) => n === last ? { ...t, card: c, reply: c.text || c.done || c.order?.text || t.reply } : t) }))
@@ -151,12 +156,12 @@ export function Talk({ ask }) {
       <div className="body f"><div className="chat">
         {err && <Wait err={err} />}
         {h && !h.turns.length && !busy && <div className="b it">Hi {(home.me.name || me.owner_name).split(' ')[0]}. Ask me anything. I remember the same things here and at home.</div>}
-        {h?.turns.map((t, n) => <div key={t.id} style={{ display: 'contents' }}>{t.you && <div className="b me">{t.you}</div>}{n === last && (t.card.order || t.card.placed || t.card.cart) ? <OrderCard v={t.card} set={setCard} /> : <>{t.sky?.map((w, i) => <WeatherCard v={w} key={i} />)}{(t.reply || !t.sky) && <div className="b it">{t.reply === OLD_ORDER ? 'I showed you Instamart items here. I don’t save them, because prices and stock change. Ask again to see them now.' : t.reply}{n === seen && <button type="button" className="btn mini2" disabled={!!busy} onClick={cart}>See my cart</button>}{[...new Set((t.did || []).map(d => DID[d]).filter(Boolean))].map(d => <em key={d}>{d}</em>)}</div>}</>}</div>)}
+        {h?.turns.map((t, n) => <div key={t.id} style={{ display: 'contents' }}>{t.you && <div className="b me">{t.you}</div>}{n === last && (t.card.order || t.card.placed || t.card.cart) ? <OrderCard v={t.card} set={setCard} /> : <>{n === tune && <Song v={t.song} quiet={!!v.now} onStop={hush} />}{t.sky?.map((w, i) => <WeatherCard v={w} key={i} />)}{(t.reply || !t.sky) && <div className="b it">{t.reply === OLD_ORDER ? 'I showed you Instamart items here. I don’t save them, because prices and stock change. Ask again to see them now.' : t.reply}{n === seen && <button type="button" className="btn mini2" disabled={!!busy} onClick={cart}>See my cart</button>}{[...new Set((t.did || []).map(d => DID[d]).filter(Boolean))].map(d => <em key={d}>{d}</em>)}</div>}</>}</div>)}
         {busy && <><div className="b me">{busy === '…' ? 'Listening…' : busy}</div><div className="b it" role="status">Thinking…</div></>}
         <div ref={end} />
       </div></div>
       <div className="ask">
-        {!v.now && <div className="chips">{(h?.turns.length ? h.turns.at(-1).choose || [] : ['What are my goals?', 'Tell me a story', 'Ask me a riddle', 'How is the weather?', 'Wake me at 6:30']).map(c => <button type="button" key={c} disabled={!!busy} onClick={() => send(c)}>{c}</button>)}</div>}
+        {!v.now && <div className="chips">{(h?.turns.length ? h.turns.at(-1).choose || [] : ['What are my goals?', 'Tell me a story', 'Play a bhajan', 'How is the weather?', 'Wake me at 6:30']).map(c => <button type="button" key={c} disabled={!!busy} onClick={() => send(c)}>{c}</button>)}</div>}
         {v.now ? <div className="live">
           <button type="button" className={`orb ${v.now}`} style={{ '--l': v.level }} onClick={v.now === 'speak' ? v.skip : undefined} disabled={v.now !== 'speak'} aria-label={v.now === 'speak' ? 'Skip the answer' : ''}><Ic n={v.now === 'speak' ? 'talk' : 'mic'} /></button>
           <p role="status"><b>{{ hear: 'Listening…', think: 'Thinking…', speak: `${name} is talking` }[v.now]}</b><small>{{ hear: 'Speak, then just stop. I will answer.', think: 'One moment', speak: 'Tap the circle to interrupt' }[v.now]}</small></p>

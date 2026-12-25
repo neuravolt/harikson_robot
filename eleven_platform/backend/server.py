@@ -386,6 +386,19 @@ def resolve_youtube_audio_url_sync(song_query: str) -> str | None:
     return None
 
 
+def find_songs_sync(song: str, child: bool = False) -> list[str]:
+    """YouTube ids for the app's player, best first. Only a search: the sound comes from YouTube's own player on the phone."""
+    try:
+        res = subprocess.run([sys.executable, "-m", "yt_dlp", "--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(duration)s\t%(title)s", f"ytsearch8:{song} song"],
+                             capture_output=True, text=True, timeout=15, check=True)
+    except Exception as exc:
+        log.error("song search failed: %s", exc)
+        return []
+    rows = [r.split("\t", 2) for r in res.stdout.splitlines() if r.count("\t") >= 2]
+    # not the short clips, live channels (no length) or hour-long mixes
+    return [i for i, secs, title in rows if re.fullmatch(r"[\w-]{11}", i) and re.fullmatch(r"[\d.]+", secs) and 60 <= float(secs) <= 1800 and not brain.bad(title, child)][:4]
+
+
 def llm_config() -> dict:
     """Active AI provider, as the super admin set it (default: Gemini)."""
     cfg = db.get_setting("llm", {}) or {}
@@ -405,7 +418,7 @@ AI_RULES = (
     "If something needed is missing, such as the time of a reminder, ask one short question instead of guessing. "
     "Use what you know about the person only when it helps the answer, and do not list it back to them. "
     "If you are not sure, say so in the language you reply in, and never make up a name, number, date or step. This holds in Hindi just as in English. If it is about their own life or area and you were not told, say that you do not know it; Help in the app is only for questions about the app. You cannot search the internet: for news, scores, live prices, phone numbers or opening times say you cannot check that. "
-    "Older things you know well are fine to answer. You cannot play music or videos: do not offer them. "
+    "Older things you know well are fine to answer. "
     "For groceries, prices come only from the ordering tool. A price they name is not a quantity.")
 # What it knows about itself and its app. Names in [ ] are on the screen: test_home.py checks that they are still there.
 APP_GUIDE = (
@@ -724,7 +737,7 @@ FEATURES = {
     "F_CHAT": (("/api/chat", "/api/chat/listen"), ()), "F_CALLS": (("/api/calls",), ("start_call", "call_back")),
     "F_MESSAGES": (("/api/messages", "/api/messages/voice"), ("send_message", "record_message")),
     "F_PEOPLE": (("/api/people/ask",), ()), "F_GROUPS": (("/api/circles", "/api/circles/join"), ()),
-    "F_UPLOADS": (("/api/vault/upload/",), ()), "F_CALENDAR": (("/api/google/start",), ()), "F_MUSIC": ((), ()),
+    "F_UPLOADS": (("/api/vault/upload/",), ()), "F_CALENDAR": (("/api/google/start",), ()), "F_MUSIC": ((), ("play_song",)),
 }
 
 
@@ -1011,6 +1024,17 @@ async def do_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict) 
         city = re.sub(r"[^A-Za-z .-]", "", str(args.get("city") or ""))[:40].strip()
         return await asyncio.to_thread(fetch_weather_sync, f"weather in {city}" if city else "weather", ten["home_city"], str(args.get("when") or ""),
                                        state.setdefault("weather", []) if state.get("person") else None) or ""  # only the app has a screen
+    if name == "play_song":
+        song = re.sub(r"[^\w '&.,()-]|_", " ", str(args.get("song") or ""))
+        song = re.sub(r"\s+", " ", song).strip()[:80]
+        if not song:
+            return ASK_SONG_TEXT
+        child = bool(who and who["role"] == "minor")
+        ids = [] if brain.bad(song, child) else await asyncio.to_thread(find_songs_sync, song, child)
+        if not ids:
+            return "Sorry, I could not play that song."
+        state["song"] = {"name": song, "ids": ids}
+        return f"Playing {song}."
     log.warning("AI asked for unknown tool %r", name)
     return ""
 
@@ -1072,7 +1096,8 @@ def stream_llm_sentences_sync(user_text: str, history: list[dict], tenant: dict,
             tools = [t for t in tools if t["name"] not in ("order_groceries", "grocery_status")]
         if brain.needs_weather(user_text):
             tools = [{**t, "must": True} if t["name"] == "get_weather" else t for t in tools]
-        system = _system_prompt(tenant, volume)
+        system = _system_prompt(tenant, volume) + (
+            " When they want to hear a song, music or a bhajan, call play_song. If they did not say which, ask." if "play_song" in may else " You cannot play music or videos: do not offer them.")
         for last in (False, True):
             buf, sent = "", False
             try:
@@ -5758,6 +5783,8 @@ def api_admin_product_delete(model: str, _: dict = Depends(require_admin)):
 # ===================== Talk in the app =====================
 # Not for a phone: reading messages aloud, spoken PINs, recording on the robot
 APP_SKIP = {"play_messages", "message_briefing", "record_message", "switch_profile", "lock_profile", "offer_memory", "set_away"}
+PLAY_SONG = {"name": "play_song", "description": "Play a song, bhajan or other music on the phone. Not for games or sports.",
+             "parameters": {"type": "object", "properties": {"song": {"type": "string", "description": "song name, with the singer or film if they said it"}}, "required": ["song"]}}  # the robot has its own way
 ROBOT_ONLY = {"set_volume", "gesture", "mute_mic", "start_call", "call_back"}
 
 
@@ -5826,7 +5853,7 @@ async def api_chat(body: ChatBody, ten: dict = Depends(get_home)):
     speaker = {**ten, "profile": who, "pid": pid, "robot_name": robot_name(dev) if dev else "Harikson", "home_city": ten["person"]["home_city"] or ten["home_city"],
                "why_not": "" if online else f"{robot_name(dev)} is offline now, so switch it on first." if dev else "You have not added a robot yet."}
     may_set = me["role"] != "minor" or me["can_settings"]
-    tools = [t for t in TOOLS if t["name"] not in APP_SKIP and (online or t["name"] not in ROBOT_ONLY)
+    tools = [t for t in [*TOOLS, PLAY_SONG] if t["name"] not in APP_SKIP and (online or t["name"] not in ROBOT_ONLY)
              and (may_set or t["name"] not in ("set_volume", "mute_mic", "smart_home"))]
     order_id = ORDER_ASKED.pop(ten["account"], "")  # a yes counts only right after the question
     picked = await answer_which(AppLink(did), state, ten, WHICH.pop(ten["account"], None), text)
@@ -5871,12 +5898,12 @@ async def api_chat(body: ChatBody, ten: dict = Depends(get_home)):
     if state.get("order"):
         ORDER_ASKED[ten["account"]] = state["order"]
         return {"reply": reply, "did": used, "choose": order_choices(state), "card": order_card(ten["account"], state)}
-    if not body.private and not brain.care(text) and not {"calendar_events", "order_groceries", "grocery_status"} & set(used) and online and did not in IN_CALL and not in_quiet_hours(ten):
+    if not body.private and not brain.care(text) and not {"calendar_events", "order_groceries", "grocery_status", "play_song"} & set(used) and online and did not in IN_CALL and not in_quiet_hours(ten):
         asyncio.create_task(push_tts_to_device(did, reply, as_is=True))
     if state.get("which"):
         WHICH[ten["account"]] = state["which"]
         return {"reply": reply, "did": [], "choose": [o["label"] for o in state["which"]["options"][:4]]}
-    return {"reply": reply, "did": used, **({"weather": state["weather"][:3]} if state.get("weather") else {}), **({"card": order_card(ten["account"], state)} if state.get("placed") or state.get("cart") else {})}
+    return {"reply": reply, "did": used, **({"song": state["song"]} if state.get("song") else {}), **({"weather": state["weather"][:3]} if state.get("weather") else {}), **({"card": order_card(ten["account"], state)} if state.get("placed") or state.get("cart") else {})}
 
 
 @app.post("/api/chat/listen")
