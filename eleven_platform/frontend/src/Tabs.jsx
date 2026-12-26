@@ -131,8 +131,12 @@ export function Talk({ ask }) {
     try {
       const r = await req('/api/chat', { method: 'POST', body: JSON.stringify({ text: q, private: only || !on, device_id: robot?.device_id || '' }) })
       const ends = r.song?.minutes ? Date.now() + r.song.minutes * 60000 : 0
-      const again = playing && r.song?.auto && h.turns[tune].song.name.toLowerCase() === r.song.name.toLowerCase()   // the same music, only longer or shorter: it plays on
-      if (again) setH(o => ({ turns: o.turns.map(t => t.song ? { ...t, song: { ...t.song, auto: true, until: ends } } : t) }))
+      const again = playing && r.song && (r.song.minutes || !r.song.one) && h.turns[tune].song.name.toLowerCase() === r.song.name.toLowerCase()   // the same music, only longer or shorter: it plays on
+      if (r.song && !again) {
+        if (playing) hush()
+        if ((spoken || aloud) && here) { await Promise.race([v.speak(r.reply), new Promise(d => setTimeout(d, 8000))]); v.skip() }   // "Playing …" first, then the music
+      }
+      if (again) setH(o => ({ turns: o.turns.map(t => t.song ? { ...t, song: { ...t.song, until: ends } } : t) }))
       setH(o => ({ turns: [...(o?.turns || []), { id: `n${Date.now()}`, you: q, did: r.did, choose: r.card?.order ? undefined : r.choose, card: r.card, sky: r.weather, song: again ? undefined : r.song && { ...r.song, until: ends }, reply: (r.weather || []).reduce((x, w) => x.replace(w.text, ''), r.reply).trim() }] }))
       said = r.song ? null : r.reply   // a song: no talking over it, and the microphone would only hear the music
       if (said && aloud && !spoken && here) v.speak(said)

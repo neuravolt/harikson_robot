@@ -1064,8 +1064,8 @@ async def do_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict) 
         ids = [] if brain.bad(f"{song} {kind}", child) else await asyncio.to_thread(*((find_songs_sync, song, child) if song else (songs_like_sync, kind, child)))
         if not ids:
             return "Sorry, I could not play that song."
-        # one: ids are the same song, else different songs. auto: go on with more of this kind
-        state["song"] = {"name": song or kind, "kind": kind, "ids": ids, "one": bool(song), "auto": not song or args.get("keep_on") is True or minutes > 0, "minutes": minutes}
+        # one: ids are the same song, else different songs. auto: always goes on with more of this kind (apps opened before 27 Dec 2026 still read it)
+        state["song"] = {"name": song or kind, "kind": kind, "ids": ids, "one": bool(song), "auto": True, "minutes": minutes}
         return f"Playing {song or kind} for {_say_duration(minutes * 60)}." if minutes else f"Playing {song or kind}."
     log.warning("AI asked for unknown tool %r", name)
     return ""
@@ -5820,7 +5820,6 @@ PLAY_SONG = {"name": "play_song", "description": "Play a song, bhajan or other m
                  "want": {"type": "string", "description": "what they want to hear, in their words: a song name (with the singer or film if they said it), a mood, a kind or a singer"},
                  "one_song": {"type": "boolean", "description": "true if want is the name of a song, like Kesariya. false for a mood, a kind or a singer, like sad songs, bhajan, Arijit Singh."},
                  "kind": {"type": "string", "description": "the sort of music it is, 1 to 4 words, used to find more like it: mood and language, or the singer, e.g. sad Hindi, romantic Hindi, party Punjabi, Krishna bhajan, Arijit Singh. Never a song name: for one song, your best guess of its mood."},
-                 "keep_on": {"type": "boolean", "description": "true if they want music to go on after this song"},
                  "minutes": {"type": "integer", "description": "only if they said how long or until when: minutes from now"}}, "required": ["want", "one_song", "kind"]}}  # the robot has its own way
 ROBOT_ONLY = {"set_volume", "gesture", "mute_mic", "start_call", "call_back"}
 

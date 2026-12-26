@@ -184,10 +184,10 @@ def _like(kind, child=False, seen=None, name=""): asked.append((kind, child, see
 real_like, server.find_songs_sync, server.songs_like_sync = server.songs_like_sync, _find, _like
 real_find = lambda x: [i for i, _ in server._search_songs(x, 8, 1800, False)]  # noqa: E731
 r = ok(talk(O, "can you play Banjara", call("play_song", want="Banjara; <b>", kind="romantic Hindi")))
-assert r["song"] == {"name": "Banjara b", "kind": "romantic Hindi", "ids": ["a" * 11, "b" * 11], "one": True, "auto": False, "minutes": 0} and r["reply"] == "Playing Banjara b.", r
+assert r["song"] == {"name": "Banjara b", "kind": "romantic Hindi", "ids": ["a" * 11, "b" * 11], "one": True, "auto": True, "minutes": 0} and r["reply"] == "Playing Banjara b.", r
 assert "play_song" in seen[-1][2] and "call play_song" in seen[-1][0] and "cannot play music" not in seen[-1][0]
 r = ok(talk(O, "sad songs for 90 minutes", call("play_song", want="sad songs", one_song=False, kind="sad Hindi", minutes=90))); assert r["reply"] == "Playing sad Hindi for 1 hour 30 minutes." and r["song"]["minutes"] == 90 and r["song"]["auto"] and not r["song"]["one"], r
-assert ok(talk(O, "Banjara and go on", call("play_song", want="Banjara", kind="sad Hindi", keep_on=True)))["song"]["auto"] and ok(talk(O, "z", call("play_song", want="party", one_song=False, kind="party", minutes=99999)))["song"]["minutes"] == 720 and ok(talk(O, "z", call("play_song", want="party", one_song=False, kind="party", minutes="x")))["song"]["minutes"] == 0
+assert ok(talk(O, "z", call("play_song", want="Banjara", kind="sad Hindi", just_once=True)))["song"]["auto"] and ok(talk(O, "z", call("play_song", want="party", one_song=False, kind="party", minutes=99999)))["song"]["minutes"] == 720 and ok(talk(O, "z", call("play_song", want="party", one_song=False, kind="party", minutes="x")))["song"]["minutes"] == 0
 n = len(said); r = ok(talk(O, "one more", call("play_song", want="Kesariya"), private=False)); time.sleep(0.1); assert r["song"] and len(said) == n  # the phone plays it, the robot stays quiet
 assert ok(talk(K, "a rhyme please", call("play_song", want="Lakdi ki kathi")))["song"] and asked[-1][1] is True
 assert "song" not in ok(talk(O, "xx", call("play_song", want="nothing here"))) and "song" not in ok(talk(O, "music", call("play_song", want="", kind="")))
