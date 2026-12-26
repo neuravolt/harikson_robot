@@ -11,11 +11,11 @@ export function loud(rms, floor) {
 }
 
 /** answer(text) sends the words and gives back what to say ('' = nothing). */
-export function useVoice({ req, token, voice, notify, answer }) {
+export function useVoice({ req, token, voice, notify, answer, bye }) {
   const [now, setNow] = useState('')        // '' | hear | think | speak
   const [level, setLevel] = useState(0)
-  const run = useRef(0), ctx = useRef(null), cut = useRef(null), ask = useRef(answer)
-  ask.current = answer
+  const run = useRef(0), ctx = useRef(null), cut = useRef(null), ask = useRef(answer), leave = useRef(bye)
+  ask.current = answer; leave.current = bye
   const sound = () => { ctx.current ||= new (window.AudioContext || window.webkitAudioContext)(); if (ctx.current.state !== 'running') ctx.current.resume(); return ctx.current }  // phones allow sound only after a tap
   const stop = () => { run.current++; cut.current?.(); window.speechSynthesis?.cancel(); setNow(''); setLevel(0) }
   useEffect(() => {
@@ -99,7 +99,7 @@ export function useVoice({ req, token, voice, notify, answer }) {
       try { text = await heard.early || await words(heard.file) } catch (e) { if (++missed > 1) { notify(e.message); break } }
       if (run.current !== me) return
       if (!text) { setNow('hear'); continue }
-      if (BYE.test(text.trim())) break
+      if (BYE.test(text.trim())) { leave.current?.(text.trim()); break }
       missed = 0
       const reply = await ask.current(text)
       if (run.current !== me) return

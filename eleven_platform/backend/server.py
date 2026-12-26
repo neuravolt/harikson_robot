@@ -7,6 +7,7 @@ Run:
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -14,6 +15,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -386,17 +388,42 @@ def resolve_youtube_audio_url_sync(song_query: str) -> str | None:
     return None
 
 
-def find_songs_sync(song: str, child: bool = False) -> list[str]:
-    """YouTube ids for the app's player, best first. Only a search: the sound comes from YouTube's own player on the phone."""
+def _search_songs(query: str, many: int, longest: int, child: bool) -> list[tuple[str, str]]:
+    """(YouTube id, title) for the app's player, best first. Only a search: the sound comes from YouTube's own player on the phone."""
     try:
-        res = subprocess.run([sys.executable, "-m", "yt_dlp", "--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(duration)s\t%(title)s", f"ytsearch8:{song} song"],
+        res = subprocess.run([sys.executable, "-m", "yt_dlp", "--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(duration)s\t%(title)s", f"ytsearch{many}:{query}"],
                              capture_output=True, text=True, timeout=15, check=True)
     except Exception as exc:
         log.error("song search failed: %s", exc)
         return []
     rows = [r.split("\t", 2) for r in res.stdout.splitlines() if r.count("\t") >= 2]
     # not the short clips, live channels (no length) or hour-long mixes
-    return [i for i, secs, title in rows if re.fullmatch(r"[\w-]{11}", i) and re.fullmatch(r"[\d.]+", secs) and 60 <= float(secs) <= 1800 and not brain.bad(title, child)][:4]
+    return [(i, title) for i, secs, title in rows if re.fullmatch(r"[\w-]{11}", i) and re.fullmatch(r"[\d.]+", secs) and 60 <= float(secs) <= longest and not brain.bad(title, child)]
+
+
+def find_songs_sync(song: str, child: bool = False) -> list[str]:
+    """One song: a few videos of it, because an owner may forbid playing outside YouTube."""
+    return [i for i, _ in _search_songs(f"{song} song", 8, 1800, child)][:4]
+
+
+def songs_like_sync(kind: str, child: bool = False, seen: list[str] | None = None, name: str = "") -> list[str]:
+    """Different songs of one kind ("sad Hindi", "Arijit Singh"), mixed. The ones already heard come again only when all were heard."""
+    # ponytail: the same song under two different titles can come twice; after the 80 results (one to three hours) they come again
+    out, names = {}, {name.lower()} if name else set()
+    with ThreadPoolExecutor(2) as pool:  # two ways of asking: one alone gives mostly hour-long mixes
+        found = pool.map(lambda q: _search_songs(q, 40, 720, child), (f"{kind} song", f"{kind} full video song"))
+    for i, title in [x for part in found for x in part]:
+        t = re.split(r"[|(\[:]| - ", title.lower())[0].strip()
+        if t and not any(n in title.lower() for n in names if len(n) > 3):
+            names.add(t)
+            out[i] = t
+    fresh = [i for i in out if i not in set(seen or [])] or list(out)
+    random.shuffle(fresh)
+    return fresh[:12]
+
+
+def song_words(x) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w '&.,()-]|_", " ", str(x or ""))).strip()[:80]
 
 
 def llm_config() -> dict:
@@ -737,7 +764,7 @@ FEATURES = {
     "F_CHAT": (("/api/chat", "/api/chat/listen"), ()), "F_CALLS": (("/api/calls",), ("start_call", "call_back")),
     "F_MESSAGES": (("/api/messages", "/api/messages/voice"), ("send_message", "record_message")),
     "F_PEOPLE": (("/api/people/ask",), ()), "F_GROUPS": (("/api/circles", "/api/circles/join"), ()),
-    "F_UPLOADS": (("/api/vault/upload/",), ()), "F_CALENDAR": (("/api/google/start",), ()), "F_MUSIC": ((), ("play_song",)),
+    "F_UPLOADS": (("/api/vault/upload/",), ()), "F_CALENDAR": (("/api/google/start",), ()), "F_MUSIC": (("/api/chat/songs",), ("play_song",)),
 }
 
 
@@ -1001,7 +1028,6 @@ async def do_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict) 
             pick = [i for i in items if i["kind"] in ("note", "voice") or i["caption"]]
             if not pick:
                 return f"{c['name']} has no memories in its vault yet."
-            import random
             asyncio.create_task(play_vault_item(did, random.choice(pick)))
             return ""
         lines = [f"{datetime.fromtimestamp(i['taken_at'], IST):%B %Y}, {i['by_name']}: {i['caption']}" for i in reversed(items) if i["caption"]][-40:]
@@ -1025,16 +1051,22 @@ async def do_tool(ws: WebSocket, state: dict, ten: dict, name: str, args: dict) 
         return await asyncio.to_thread(fetch_weather_sync, f"weather in {city}" if city else "weather", ten["home_city"], str(args.get("when") or ""),
                                        state.setdefault("weather", []) if state.get("person") else None) or ""  # only the app has a screen
     if name == "play_song":
-        song = re.sub(r"[^\w '&.,()-]|_", " ", str(args.get("song") or ""))
-        song = re.sub(r"\s+", " ", song).strip()[:80]
-        if not song:
+        want, kind = song_words(args.get("want")), song_words(args.get("kind"))
+        song = want if args.get("one_song") is not False else ""
+        if not want:
             return ASK_SONG_TEXT
+        kind = kind or want
         child = bool(who and who["role"] == "minor")
-        ids = [] if brain.bad(song, child) else await asyncio.to_thread(find_songs_sync, song, child)
+        try:
+            minutes = max(0, min(int(args.get("minutes") or 0), 720))
+        except (TypeError, ValueError):
+            minutes = 0
+        ids = [] if brain.bad(f"{song} {kind}", child) else await asyncio.to_thread(*((find_songs_sync, song, child) if song else (songs_like_sync, kind, child)))
         if not ids:
             return "Sorry, I could not play that song."
-        state["song"] = {"name": song, "ids": ids}
-        return f"Playing {song}."
+        # one: ids are the same song, else different songs. auto: go on with more of this kind
+        state["song"] = {"name": song or kind, "kind": kind, "ids": ids, "one": bool(song), "auto": not song or args.get("keep_on") is True or minutes > 0, "minutes": minutes}
+        return f"Playing {song or kind} for {_say_duration(minutes * 60)}." if minutes else f"Playing {song or kind}."
     log.warning("AI asked for unknown tool %r", name)
     return ""
 
@@ -5783,8 +5815,13 @@ def api_admin_product_delete(model: str, _: dict = Depends(require_admin)):
 # ===================== Talk in the app =====================
 # Not for a phone: reading messages aloud, spoken PINs, recording on the robot
 APP_SKIP = {"play_messages", "message_briefing", "record_message", "switch_profile", "lock_profile", "offer_memory", "set_away"}
-PLAY_SONG = {"name": "play_song", "description": "Play a song, bhajan or other music on the phone. Not for games or sports.",
-             "parameters": {"type": "object", "properties": {"song": {"type": "string", "description": "song name, with the singer or film if they said it"}}, "required": ["song"]}}  # the robot has its own way
+PLAY_SONG = {"name": "play_song", "description": "Play a song, bhajan or other music on the phone, or change how long it plays (same song and kind again, with minutes). Not for games or sports.",
+             "parameters": {"type": "object", "properties": {
+                 "want": {"type": "string", "description": "what they want to hear, in their words: a song name (with the singer or film if they said it), a mood, a kind or a singer"},
+                 "one_song": {"type": "boolean", "description": "true if want is the name of a song, like Kesariya. false for a mood, a kind or a singer, like sad songs, bhajan, Arijit Singh."},
+                 "kind": {"type": "string", "description": "the sort of music it is, 1 to 4 words, used to find more like it: mood and language, or the singer, e.g. sad Hindi, romantic Hindi, party Punjabi, Krishna bhajan, Arijit Singh. Never a song name: for one song, your best guess of its mood."},
+                 "keep_on": {"type": "boolean", "description": "true if they want music to go on after this song"},
+                 "minutes": {"type": "integer", "description": "only if they said how long or until when: minutes from now"}}, "required": ["want", "one_song", "kind"]}}  # the robot has its own way
 ROBOT_ONLY = {"set_volume", "gesture", "mute_mic", "start_call", "call_back"}
 
 
@@ -5904,6 +5941,25 @@ async def api_chat(body: ChatBody, ten: dict = Depends(get_home)):
         WHICH[ten["account"]] = state["which"]
         return {"reply": reply, "did": [], "choose": [o["label"] for o in state["which"]["options"][:4]]}
     return {"reply": reply, "did": used, **({"song": state["song"]} if state.get("song") else {}), **({"weather": state["weather"][:3]} if state.get("weather") else {}), **({"card": order_card(ten["account"], state)} if state.get("placed") or state.get("cart") else {})}
+
+
+class SongsBody(BaseModel):
+    kind: str = Field(min_length=1, max_length=80)
+    name: str = Field("", max_length=80)
+    seen: list[str] = Field([], max_length=100)
+
+
+@app.post("/api/chat/songs")
+async def api_chat_songs(body: SongsBody, ten: dict = Depends(get_home)):
+    """More songs of the same kind, when the ones the app has are over."""
+    if too_many(f"songs:{ten['account']}", 20, 60):
+        raise HTTPException(status_code=429, detail="One moment, that was a lot of songs.")
+    child, kind = ten["me"]["role"] == "minor", song_words(body.kind)
+    if child and in_quiet_hours(ten["me"]):
+        raise HTTPException(status_code=403, detail="It is quiet time now.")
+    if not kind or brain.bad(kind, child):
+        return {"ids": []}
+    return {"ids": await asyncio.to_thread(songs_like_sync, kind, child, body.seen, song_words(body.name))}
 
 
 @app.post("/api/chat/listen")

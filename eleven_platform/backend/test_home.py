@@ -177,22 +177,33 @@ assert "set_volume" not in (ok(talk(K, "louder", ["No."])) and seen[-1][2])
 assert "ask a parent" in ok(talk(K, "tell mummy", call("send_message", to="Mummy", message="hi")))["reply"]
 ok(c.delete("/api/chat", headers=O)); assert "vikram-secret" in hist(P) and "secret-one" not in hist(O)
 # ---------- Songs in the app ----------
+from unittest import mock as _m  # noqa: E402
 asked = []
 def _find(song, child=False): asked.append((song, child)); return [] if "nothing" in song else ["a" * 11, "b" * 11]
-real_find, server.find_songs_sync = server.find_songs_sync, _find
-r = ok(talk(O, "can you play Banjara", call("play_song", song="Banjara; <b>")))
-assert r["song"] == {"name": "Banjara b", "ids": ["a" * 11, "b" * 11]} and r["reply"] == "Playing Banjara b.", r
+def _like(kind, child=False, seen=None, name=""): asked.append((kind, child, seen, name)); return ["c" * 11, "d" * 11]
+real_like, server.find_songs_sync, server.songs_like_sync = server.songs_like_sync, _find, _like
+real_find = lambda x: [i for i, _ in server._search_songs(x, 8, 1800, False)]  # noqa: E731
+r = ok(talk(O, "can you play Banjara", call("play_song", want="Banjara; <b>", kind="romantic Hindi")))
+assert r["song"] == {"name": "Banjara b", "kind": "romantic Hindi", "ids": ["a" * 11, "b" * 11], "one": True, "auto": False, "minutes": 0} and r["reply"] == "Playing Banjara b.", r
 assert "play_song" in seen[-1][2] and "call play_song" in seen[-1][0] and "cannot play music" not in seen[-1][0]
-n = len(said); r = ok(talk(O, "one more", call("play_song", song="Kesariya"), private=False)); time.sleep(0.1); assert r["song"] and len(said) == n  # the phone plays it, the robot stays quiet
-assert ok(talk(K, "a rhyme please", call("play_song", song="Lakdi ki kathi")))["song"] and asked[-1][1] is True
-assert "song" not in ok(talk(O, "xx", call("play_song", song="nothing here"))) and "song" not in ok(talk(O, "music", call("play_song", song="")))
-from unittest import mock as _m  # noqa: E402
+r = ok(talk(O, "sad songs for 90 minutes", call("play_song", want="sad songs", one_song=False, kind="sad Hindi", minutes=90))); assert r["reply"] == "Playing sad Hindi for 1 hour 30 minutes." and r["song"]["minutes"] == 90 and r["song"]["auto"] and not r["song"]["one"], r
+assert ok(talk(O, "Banjara and go on", call("play_song", want="Banjara", kind="sad Hindi", keep_on=True)))["song"]["auto"] and ok(talk(O, "z", call("play_song", want="party", one_song=False, kind="party", minutes=99999)))["song"]["minutes"] == 720 and ok(talk(O, "z", call("play_song", want="party", one_song=False, kind="party", minutes="x")))["song"]["minutes"] == 0
+n = len(said); r = ok(talk(O, "one more", call("play_song", want="Kesariya"), private=False)); time.sleep(0.1); assert r["song"] and len(said) == n  # the phone plays it, the robot stays quiet
+assert ok(talk(K, "a rhyme please", call("play_song", want="Lakdi ki kathi")))["song"] and asked[-1][1] is True
+assert "song" not in ok(talk(O, "xx", call("play_song", want="nothing here"))) and "song" not in ok(talk(O, "music", call("play_song", want="", kind="")))
+assert ok(c.post("/api/chat/songs", json={"kind": "sad Hindi", "name": "Banjara", "seen": ["a" * 11]}, headers=K))["ids"] and asked[-1] == ("sad Hindi", True, ["a" * 11], "Banjara")
+assert c.post("/api/chat/songs", json={"kind": "sad"}).status_code == 401
 get_ = server.settings.get
-with _m.patch.object(server.settings, "get", lambda k: False if k == "F_MUSIC" else get_(k)): assert "song" not in ok(talk(O, "again", call("play_song", song="Kesariya")))
+with _m.patch.object(server.settings, "get", lambda k: False if k == "F_MUSIC" else get_(k)):
+    assert "song" not in ok(talk(O, "again", call("play_song", want="Kesariya"))) and c.post("/api/chat/songs", json={"kind": "sad"}, headers=O).status_code == 503
 assert "play_song" not in {t["name"] for t in server.TOOLS}  # the robot has its own way
 rows_ = "\n".join(["a" * 11 + "\t200.0\tGood", "b" * 11 + "\t20\tShort", "c" * 11 + "\tNA\tLive", "d" * 11 + "\t9000\tMix", "bad\t200\tx", "e" * 11 + "\t180\tTab\there"])
 with _m.patch.object(server.subprocess, "run", return_value=_m.Mock(stdout=rows_)): assert real_find("x") == ["a" * 11, "e" * 11]
 with _m.patch.object(server.subprocess, "run", side_effect=OSError): assert real_find("x") == []
+like_ = [("1" * 11, "Kesariya (Full Video) | Arijit"), ("2" * 11, "Kesariya - Lyrics"), ("3" * 11, "Tum Hi Ho | Aashiqui"), ("4" * 11, "Channa Mereya [HD]"), ("5" * 11, "Best of Banjara")]
+with _m.patch.object(server, "_search_songs", return_value=like_):
+    assert set(real_like("x", name="Banjara")) == {"1" * 11, "3" * 11, "4" * 11}  # each song once, and not the one just heard
+    assert real_like("x", seen=["1" * 11, "3" * 11, "5" * 11]) == ["4" * 11] and len(real_like("x", seen=["1" * 11, "3" * 11, "4" * 11, "5" * 11])) == 4  # all heard: from the start
 # ---------- What it learns about each person ----------
 now_ = int(time.time()); mems_of = lambda h: {m["text"]: m for m in ok(c.get("/api/memories", headers=h))["memories"]}  # noqa: E731
 pidP = next(p["id"] for p in db.profiles(tO) if p["account_id"] == tP); pidK = next(p["id"] for p in db.profiles(tO) if p["account_id"] == tK)

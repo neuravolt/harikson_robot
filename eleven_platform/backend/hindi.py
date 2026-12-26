@@ -290,6 +290,7 @@ Okay, I will not remember it.=ठीक है, इसे याद नहीं
 I already know that.=यह पहले से याद है।
 Which song would you like me to play?=कौन सा गाना सुनना है?
 Playing {x}.={} चल रहा है।
+Playing {x} for {d}.={} {} तक चलेगा।
 Sorry, I could not play that song.=माफ़ कीजिए, वह गाना नहीं चल पाया।
 Call from {x}.={} की कॉल है।
 Circle call in {x} from {x}.={} ग्रुप में {} की कॉल है।
